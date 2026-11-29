@@ -23,6 +23,3 @@ third_party/unpacked/
 # Büyük kare dökümleri ve günlükler
 *.ppm
 *.log
-
-# Ölçüm araçlarının yazdığı yerel kanıtlar
-kanit/

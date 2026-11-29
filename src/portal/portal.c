@@ -1162,29 +1162,65 @@ empty_results(void)
 static void
 log_capture_stream(void)
 {
-  struct crd_stream_info info;
+  int n = capture_stream_count();
 
-  if (capture_stream_info(&info) == 0) {
-    fprintf(stderr,
-            "capture_stream node_id=%u size=%dx%d mapping=%s\n",
-            info.node_id,
-            info.width,
-            info.height,
-            info.mapping_id);
+  if (n > 0) {
+    for (int i = 0; i < n; i++) {
+      struct crd_stream_info info;
+      if (capture_stream_info_at(i, &info) == 0) {
+        fprintf(stderr,
+                "capture_stream[%d] node_id=%u size=%dx%d pos=%d,%d mapping=%s\n",
+                i, info.node_id, info.width, info.height,
+                info.x, info.y, info.mapping_id);
+        /* İlk akışta crd-proxy.sh --proof beklentisi olan eski biçimi de bas. */
+        if (i == 0) {
+          fprintf(stderr,
+                  "capture_stream node_id=%u size=%dx%d mapping=%s\n",
+                  info.node_id, info.width, info.height, info.mapping_id);
+        }
+      }
+    }
+    return;
+  }
+
+  {
+    struct crd_stream_info info;
+    if (capture_stream_info(&info) == 0) {
+      fprintf(stderr,
+              "capture_stream node_id=%u size=%dx%d mapping=%s\n",
+              info.node_id,
+              info.width,
+              info.height,
+              info.mapping_id);
+    }
   }
 }
 
 static guint32 selected_source_type = CRD_SOURCE_MONITOR;
 
 static gboolean
-append_capture_stream(GVariantBuilder *streams)
+append_capture_streams(GVariantBuilder *streams)
 {
-  struct crd_stream_info info;
-  GVariantBuilder props;
+  struct crd_stream_info infos[16];
+  int n = capture_stream_count();
+  int32_t min_x = 0, min_y = 0;
   guint32 reported_type = CRD_SOURCE_MONITOR;
 
-  if (capture_stream_info(&info) != 0)
-    return FALSE;
+  if (n <= 0) {
+    if (capture_stream_info(&infos[0]) != 0)
+      return FALSE;
+    n = 1;
+  } else if (n > 16) {
+    n = 16;
+  }
+  for (int i = 0; i < n; i++) {
+    if (capture_stream_info_at(i, &infos[i]) != 0)
+      return FALSE;
+    if (infos[i].x < min_x)
+      min_x = infos[i].x;
+    if (infos[i].y < min_y)
+      min_y = infos[i].y;
+  }
 
   /* The host asks for a virtual source when it thinks there is no seat.
      The pixels are still the captured output. Report the type it asked for
@@ -1192,12 +1228,18 @@ append_capture_stream(GVariantBuilder *streams)
   if (selected_source_type == CRD_SOURCE_VIRTUAL)
     reported_type = CRD_SOURCE_VIRTUAL;
 
-  g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
-  g_variant_builder_add(&props, "{sv}", "mapping_id", g_variant_new_string(info.mapping_id));
-  g_variant_builder_add(&props, "{sv}", "position", g_variant_new("(ii)", (int) info.x, (int) info.y));
-  g_variant_builder_add(&props, "{sv}", "size", g_variant_new("(ii)", (int) info.width, (int) info.height));
-  g_variant_builder_add(&props, "{sv}", "source_type", g_variant_new_uint32(reported_type));
-  g_variant_builder_add(streams, "(u@a{sv})", info.node_id, g_variant_builder_end(&props));
+  for (int i = 0; i < n; i++) {
+    GVariantBuilder props;
+    int px = (int)(infos[i].x - min_x);
+    int py = (int)(infos[i].y - min_y);
+
+    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&props, "{sv}", "mapping_id", g_variant_new_string(infos[i].mapping_id));
+    g_variant_builder_add(&props, "{sv}", "position", g_variant_new("(ii)", px, py));
+    g_variant_builder_add(&props, "{sv}", "size", g_variant_new("(ii)", (int) infos[i].width, (int) infos[i].height));
+    g_variant_builder_add(&props, "{sv}", "source_type", g_variant_new_uint32(reported_type));
+    g_variant_builder_add(streams, "(u@a{sv})", infos[i].node_id, g_variant_builder_end(&props));
+  }
   return TRUE;
 }
 
@@ -1208,7 +1250,7 @@ start_results(gboolean clipboard_enabled)
   GVariantBuilder results;
 
   g_variant_builder_init(&streams, G_VARIANT_TYPE("a(ua{sv})"));
-  if (!append_capture_stream(&streams)) {
+  if (!append_capture_streams(&streams)) {
     g_variant_builder_clear(&streams);
     return NULL;
   }
@@ -1227,7 +1269,7 @@ screencast_start_results(void)
   GVariantBuilder results;
 
   g_variant_builder_init(&streams, G_VARIANT_TYPE("a(ua{sv})"));
-  if (!append_capture_stream(&streams)) {
+  if (!append_capture_streams(&streams)) {
     g_variant_builder_clear(&streams);
     return NULL;
   }
@@ -1709,6 +1751,7 @@ crd_portal_run(const char *bus_address)
     return 4;
   }
   eis_server_set_capture_info(capture_stream_info);
+  eis_server_set_capture_streams(capture_stream_count, capture_stream_info_at);
 
   {
     int olay_rc = olay_init();

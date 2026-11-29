@@ -29,6 +29,7 @@ enum giris_rec_kind {
  * Canlı kapı kapalıyken sanal aygıt çağrısı buraya yazılır. */
 struct giris_rec {
 	enum giris_rec_kind kind;
+	int output_idx;
 	uint32_t time_ms;
 	uint32_t x, y, x_extent, y_extent;
 	double dx, dy;

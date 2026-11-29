@@ -20,8 +20,11 @@
 
 #define CRD_EIS_SEAT_NAME "crd-seat"
 #define CRD_EIS_DEVICE_NAME "crd-virtual-input"
+#define CRD_EIS_MAX_REGIONS 16
 
 static int (*g_stream_info)(struct crd_stream_info *out);
+static int (*g_stream_count)(void);
+static int (*g_stream_info_at)(int index, struct crd_stream_info *out);
 
 void
 eis_server_set_capture_info(int (*stream_info)(struct crd_stream_info *out))
@@ -29,55 +32,88 @@ eis_server_set_capture_info(int (*stream_info)(struct crd_stream_info *out))
 	g_stream_info = stream_info;
 }
 
-/* Portal yakalamayı bağlamışsa onun ölçüsü. Yoksa aynı Wayland seçimi.
- * libeis ofseti işaretsizdir; negatif mantıksal konum kabul edilmez. */
-static int
-load_region(char *mapping, size_t mapping_n, uint32_t *w, uint32_t *h, uint32_t *x,
-	    uint32_t *y)
+void
+eis_server_set_capture_streams(
+    int (*stream_count)(void),
+    int (*stream_info_at)(int index, struct crd_stream_info *out))
 {
-	if (g_stream_info) {
-		struct crd_stream_info info;
+	g_stream_count = stream_count;
+	g_stream_info_at = stream_info_at;
+}
 
-		if (g_stream_info(&info) == 0) {
-			if (info.mapping_id[0] != '\0' && info.width > 0 && info.height > 0 &&
-			    info.x >= 0 && info.y >= 0) {
-				snprintf(mapping, mapping_n, "%s", info.mapping_id);
-				*w = (uint32_t)info.width;
-				*h = (uint32_t)info.height;
-				*x = (uint32_t)info.x;
-				*y = (uint32_t)info.y;
-				fprintf(stderr, "crd-eis: bölge yakalamadan %s %ux%u +%u,%u\n",
-					mapping, *w, *h, *x, *y);
-				return 0;
+struct eis_region_spec {
+	char mapping[128];
+	int32_t x, y, width, height;
+};
+
+/* Portal yakalamayı bağlamışsa onun ölçülerini, yoksa Wayland listesini alır.
+ * libeis ofseti işaretsizdir; negatif mantıksal konumlar ortak en küçük köşeye
+ * kaydırılır. */
+static int
+load_regions(struct eis_region_spec *out, int cap)
+{
+	int count = 0;
+
+	if (cap <= 0)
+		return -1;
+	if (g_stream_count && g_stream_info_at) {
+		int total = g_stream_count();
+		if (total > cap)
+			total = cap;
+		for (int i = 0; i < total; i++) {
+			struct crd_stream_info info;
+			if (g_stream_info_at(i, &info) != 0 ||
+			    info.mapping_id[0] == '\0' || info.width <= 0 || info.height <= 0) {
+				fprintf(stderr,
+					"crd-eis: yakalama bilgisi[%d] geçersiz (%s %dx%d +%d,%d)\n",
+					i, info.mapping_id, info.width, info.height, info.x, info.y);
+				continue;
 			}
-			fprintf(stderr,
-				"crd-eis: yakalama bilgisi geçersiz (%s %dx%d +%d,%d)\n",
-				info.mapping_id, info.width, info.height, info.x, info.y);
-			return -1;
+			snprintf(out[count].mapping, sizeof out[count].mapping, "%.127s",
+				 info.mapping_id);
+			out[count].x = info.x;
+			out[count].y = info.y;
+			out[count].width = info.width;
+			out[count].height = info.height;
+			count++;
+		}
+		if (count > 0)
+			return count;
+		fprintf(stderr, "crd-eis: capture_stream_info_at boş, Wayland çıktısına bakılıyor\n");
+	} else if (g_stream_info) {
+		struct crd_stream_info info;
+		if (g_stream_info(&info) == 0 && info.mapping_id[0] != '\0' &&
+		    info.width > 0 && info.height > 0) {
+			snprintf(out[0].mapping, sizeof out[0].mapping, "%s", info.mapping_id);
+			out[0].x = info.x;
+			out[0].y = info.y;
+			out[0].width = info.width;
+			out[0].height = info.height;
+			return 1;
 		}
 		fprintf(stderr, "crd-eis: capture_stream_info başarısız, Wayland çıktısına bakılıyor\n");
 	}
 
 	{
-		struct crd_cikti output;
-
-		if (crd_cikti_bul(&output) != 0) {
+		struct crd_cikti outputs[CRD_EIS_MAX_REGIONS];
+		int nmax = cap < CRD_EIS_MAX_REGIONS ? cap : CRD_EIS_MAX_REGIONS;
+		int n = crd_cikti_listele(outputs, nmax);
+		if (n <= 0) {
 			return -1;
 		}
-		if (output.name[0] == '\0' || output.width <= 0 || output.height <= 0 ||
-		    output.x < 0 || output.y < 0) {
-			fprintf(stderr, "crd-eis: çıktı EIS ofsetine sığmıyor (%s %dx%d +%d,%d)\n",
-				output.name, output.width, output.height, output.x, output.y);
-			return -1;
+		for (int i = 0; i < n; i++) {
+			if (outputs[i].name[0] == '\0' || outputs[i].width <= 0 ||
+			    outputs[i].height <= 0)
+				continue;
+			snprintf(out[count].mapping, sizeof out[count].mapping, "%.127s",
+				 outputs[i].name);
+			out[count].x = outputs[i].x;
+			out[count].y = outputs[i].y;
+			out[count].width = outputs[i].width;
+			out[count].height = outputs[i].height;
+			count++;
 		}
-		snprintf(mapping, mapping_n, "%s", output.name);
-		*w = (uint32_t)output.width;
-		*h = (uint32_t)output.height;
-		*x = (uint32_t)output.x;
-		*y = (uint32_t)output.y;
-		fprintf(stderr, "crd-eis: bölge Wayland %s %ux%u +%u,%u\n", mapping, *w, *h, *x,
-			*y);
-		return 0;
+		return count > 0 ? count : -1;
 	}
 }
 
@@ -167,30 +203,42 @@ new_bound_device(struct eis_seat *seat, bool with_text)
 		eis_device_configure_capability(device, EIS_DEVICE_CAP_TEXT);
 	}
 
-	region = eis_device_new_region(device);
-	if (!region) {
-		eis_device_unref(device);
-		return NULL;
-	}
 	{
-		char mapping[128];
-		uint32_t width = 0;
-		uint32_t height = 0;
-		uint32_t x = 0;
-		uint32_t y = 0;
+		struct eis_region_spec specs[CRD_EIS_MAX_REGIONS];
+		int nreg = load_regions(specs, CRD_EIS_MAX_REGIONS);
+		int32_t min_x = 0, min_y = 0;
 
-		if (load_region(mapping, sizeof mapping, &width, &height, &x, &y) != 0) {
+		if (nreg <= 0) {
 			fprintf(stderr, "crd-eis: bölge yok, aygıt eklenmedi\n");
-			eis_region_unref(region);
 			eis_device_unref(device);
 			return NULL;
 		}
-		eis_region_set_size(region, width, height);
-		eis_region_set_offset(region, x, y);
-		eis_region_set_mapping_id(region, mapping);
+		for (int i = 0; i < nreg; i++) {
+			if (specs[i].x < min_x)
+				min_x = specs[i].x;
+			if (specs[i].y < min_y)
+				min_y = specs[i].y;
+		}
+		for (int i = 0; i < nreg; i++) {
+			uint32_t rx = (uint32_t)((int64_t)specs[i].x - min_x);
+			uint32_t ry = (uint32_t)((int64_t)specs[i].y - min_y);
+
+			region = eis_device_new_region(device);
+			if (!region) {
+				eis_device_unref(device);
+				return NULL;
+			}
+			eis_region_set_size(region, (uint32_t)specs[i].width,
+					    (uint32_t)specs[i].height);
+			eis_region_set_offset(region, rx, ry);
+			eis_region_set_mapping_id(region, specs[i].mapping);
+			eis_region_add(region);
+			eis_region_unref(region);
+			fprintf(stderr, "crd-eis: bölge[%d] %s %dx%d +%u,%u\n",
+				i, specs[i].mapping, specs[i].width, specs[i].height,
+				rx, ry);
+		}
 	}
-	eis_region_add(region);
-	eis_region_unref(region);
 
 	km_ret = eis_xkb_attach_to_device(device);
 	if (km_ret != 0) {

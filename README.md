@@ -14,7 +14,7 @@ Google's Chrome Remote Desktop host on Linux normally starts a separate virtual 
 | Sway, river, labwc, niri, Wayfire (wlroots) | **Untested.** Uses the same Wayland protocols, so it is expected to work. |
 | KDE Plasma 6 (KWin) | **Written, untested.** Capture via KWin's own screencast (`zkde_screencast`), input via `fake_input`, same clipboard. No greeter (SDDM) and no seamless handover at login. |
 | GNOME (Mutter) | **Untested.** On GNOME the CRD host uses Mutter's own remote desktop interface; `kur.sh` installs a user unit that starts it in your session. Greeter (GDM) is not supported. |
-| Multiple monitors | Not yet: one output is shared (chosen with `CRD_OUTPUT`). |
+| Multiple monitors | **Written, multi-monitor untested; single-monitor verified.** Shares all active Wayland outputs (`CRD_OUTPUT` restricts to one). |
 | File transfer | Not yet. |
 
 Per-environment details and sources: [docs/DE-DESIGN.md](docs/DE-DESIGN.md).
@@ -92,13 +92,13 @@ To remove:
 
 | Variable | Meaning |
 |---|---|
-| `CRD_OUTPUT` | Name of the output to share (e.g. `HDMI-A-1`). If unset: the only output, or with several, the one at logical 0,0. |
+| `CRD_OUTPUT` | Name of the single output to share (e.g. `HDMI-A-1`). If unset, all active outputs are shared with logical 0,0 as primary. |
 
 The keyboard layout is read from the compositor's active keymap; no setting is needed.
 
 ## Known limits
 
-- One monitor is shared.
+- Multi-monitor output/EIS wiring is implemented across capture, portal, EIS, and virtual input; live verification so far is on single-monitor Hyprland.
 - The host runs as the user whose screen is shared; to capture the greeter, that user gets ACL access to the greeter compositor's socket.
 - If the screen size changes during a connection the stream is rebuilt; this path is untested.
 - The client's on-screen keyboard (the panel with Esc, F keys, Ctrl, Win, Alt) opens empty. The client draws its keys from the keyboard layout the host sends, and the CRD host's portal path never connects its layout monitor to the input session (`PortalInteractionStrategy::CreateKeyboardLayoutMonitor` in Chromium; the GNOME path does call `SetKeyboardLayoutMonitor`), so it always sends an empty layout. This is in Google's host, not in this project. Typing with the phone's own keyboard works.

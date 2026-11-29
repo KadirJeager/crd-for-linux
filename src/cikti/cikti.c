@@ -292,65 +292,73 @@ int crd_cikti_dugum_adi(const char *output_name, char *buf, size_t buflen)
 	return 0;
 }
 
+static int collect_outputs(struct state *st)
+{
+	const char *wl_name;
+
+	memset(st, 0, sizeof *st);
+	wl_name = getenv("WAYLAND_DISPLAY");
+	st->display = wl_display_connect(NULL);
+	if (!st->display) {
+		fprintf(stderr, "crd-cikti: Wayland görüntüsüne bağlanılamadı (WAYLAND_DISPLAY=%s)\n",
+			wl_name && wl_name[0] ? wl_name : "(yok)");
+		return -1;
+	}
+	st->registry = wl_display_get_registry(st->display);
+	if (!st->registry) {
+		fprintf(stderr, "crd-cikti: wl_registry yok\n");
+		destroy_state(st);
+		return -1;
+	}
+	wl_registry_add_listener(st->registry, &registry_listener, st);
+	if (wl_display_roundtrip(st->display) < 0) {
+		fprintf(stderr, "crd-cikti: kayıt turu başarısız\n");
+		destroy_state(st);
+		return -1;
+	}
+	if (st->overflow) {
+		fprintf(stderr, "crd-cikti: %d çıktıdan fazlası okunmadı\n", MAX_OUTPUTS);
+		log_seen(st);
+		destroy_state(st);
+		return -1;
+	}
+	if (!st->manager) {
+		fprintf(stderr, "crd-cikti: zxdg_output_manager_v1 yok\n");
+		log_seen(st);
+		destroy_state(st);
+		return -1;
+	}
+	for (int i = 0; i < st->n; i++) {
+		st->outs[i].xdg = zxdg_output_manager_v1_get_xdg_output(st->manager, st->outs[i].wl);
+		if (!st->outs[i].xdg) {
+			fprintf(stderr, "crd-cikti: xdg_output kurulamadı\n");
+			destroy_state(st);
+			return -1;
+		}
+		zxdg_output_v1_add_listener(st->outs[i].xdg, &xdg_listener, &st->outs[i]);
+	}
+	if (wl_display_roundtrip(st->display) < 0 || wl_display_roundtrip(st->display) < 0) {
+		fprintf(stderr, "crd-cikti: xdg_output turu başarısız\n");
+		destroy_state(st);
+		return -1;
+	}
+	for (int i = 0; i < st->n; i++)
+		finish_identity(&st->outs[i]);
+	return 0;
+}
+
 int crd_cikti_bul(struct crd_cikti *out)
 {
 	struct state st;
 	const char *env;
-	const char *wl_name;
 	int chosen = -1;
 	const char *rule = NULL;
 
 	if (!out)
 		return -1;
-	memset(&st, 0, sizeof st);
 	memset(out, 0, sizeof *out);
-	wl_name = getenv("WAYLAND_DISPLAY");
-	st.display = wl_display_connect(NULL);
-	if (!st.display) {
-		fprintf(stderr, "crd-cikti: Wayland görüntüsüne bağlanılamadı (WAYLAND_DISPLAY=%s)\n",
-			wl_name && wl_name[0] ? wl_name : "(yok)");
+	if (collect_outputs(&st) != 0)
 		return -1;
-	}
-	st.registry = wl_display_get_registry(st.display);
-	if (!st.registry) {
-		fprintf(stderr, "crd-cikti: wl_registry yok\n");
-		destroy_state(&st);
-		return -1;
-	}
-	wl_registry_add_listener(st.registry, &registry_listener, &st);
-	if (wl_display_roundtrip(st.display) < 0) {
-		fprintf(stderr, "crd-cikti: kayıt turu başarısız\n");
-		destroy_state(&st);
-		return -1;
-	}
-	if (st.overflow) {
-		fprintf(stderr, "crd-cikti: %d çıktıdan fazlası okunmadı\n", MAX_OUTPUTS);
-		log_seen(&st);
-		destroy_state(&st);
-		return -1;
-	}
-	if (!st.manager) {
-		fprintf(stderr, "crd-cikti: zxdg_output_manager_v1 yok\n");
-		log_seen(&st);
-		destroy_state(&st);
-		return -1;
-	}
-	for (int i = 0; i < st.n; i++) {
-		st.outs[i].xdg = zxdg_output_manager_v1_get_xdg_output(st.manager, st.outs[i].wl);
-		if (!st.outs[i].xdg) {
-			fprintf(stderr, "crd-cikti: xdg_output kurulamadı\n");
-			destroy_state(&st);
-			return -1;
-		}
-		zxdg_output_v1_add_listener(st.outs[i].xdg, &xdg_listener, &st.outs[i]);
-	}
-	if (wl_display_roundtrip(st.display) < 0 || wl_display_roundtrip(st.display) < 0) {
-		fprintf(stderr, "crd-cikti: xdg_output turu başarısız\n");
-		destroy_state(&st);
-		return -1;
-	}
-	for (int i = 0; i < st.n; i++)
-		finish_identity(&st.outs[i]);
 
 	env = getenv("CRD_OUTPUT");
 	if (env && env[0] != '\0') {
@@ -423,4 +431,66 @@ int crd_cikti_bul(struct crd_cikti *out)
 		out->y, out->width, out->height, out->mode_width, out->mode_height, rule);
 	destroy_state(&st);
 	return 0;
+}
+
+int crd_cikti_listele(struct crd_cikti *out, int cap)
+{
+	struct state st;
+	const char *env;
+	int primary = -1;
+	int count = 0;
+
+	if (!out || cap <= 0)
+		return -1;
+	memset(out, 0, (size_t)cap * sizeof *out);
+	if (collect_outputs(&st) != 0)
+		return -1;
+
+	env = getenv("CRD_OUTPUT");
+	if (env && env[0] != '\0') {
+		for (int i = 0; i < st.n; i++) {
+			if (eligible(&st.outs[i]) && strcmp(st.outs[i].info.name, env) == 0) {
+				out[0] = st.outs[i].info;
+				fprintf(stderr,
+					"crd-cikti: liste[0] %s konum %d,%d boyut %dx%d (CRD_OUTPUT)\n",
+					out[0].name, out[0].x, out[0].y,
+					out[0].width, out[0].height);
+				destroy_state(&st);
+				return 1;
+			}
+		}
+		fprintf(stderr, "crd-cikti: CRD_OUTPUT=%s bulunamadı\n", env);
+		log_seen(&st);
+		destroy_state(&st);
+		return -1;
+	}
+
+	for (int i = 0; i < st.n; i++) {
+		if (!eligible(&st.outs[i]))
+			continue;
+		if (primary < 0 && st.outs[i].info.x == 0 && st.outs[i].info.y == 0)
+			primary = i;
+	}
+	if (primary >= 0 && count < cap)
+		out[count++] = st.outs[primary].info;
+	for (int i = 0; i < st.n && count < cap; i++) {
+		if (!eligible(&st.outs[i]) || i == primary)
+			continue;
+		out[count++] = st.outs[i].info;
+	}
+	if (count == 0) {
+		fprintf(stderr, "crd-cikti: adı ve mantıksal boyutu olan çıktı yok\n");
+		log_seen(&st);
+		destroy_state(&st);
+		return -1;
+	}
+	for (int i = 0; i < count; i++) {
+		fprintf(stderr,
+			"crd-cikti: liste[%d] %s \"%s\" konum %d,%d boyut %dx%d mod %dx%d\n",
+			i, out[i].name, out[i].description[0] ? out[i].description : "(açıklama yok)",
+			out[i].x, out[i].y, out[i].width, out[i].height,
+			out[i].mode_width, out[i].mode_height);
+	}
+	destroy_state(&st);
+	return count;
 }

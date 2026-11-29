@@ -185,6 +185,92 @@ paketi_ac() {
   fi
 }
 
+readonly NM_SRC="${UNPACKED}/etc/opt/chrome/native-messaging-hosts"
+readonly NM_MANIFESTS=(
+  com.google.chrome.remote_desktop.json
+  com.google.chrome.remote_assistance.json
+  com.google.chrome.remote_webauthn.json
+)
+readonly NM_TARAYICILAR=(
+  google-chrome
+  chromium
+  BraveSoftware/Brave-Browser
+  vivaldi
+  microsoft-edge
+)
+
+yerel_mesaj_kur() {
+  local cfg="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  local bdir target src name dst kurulu=0
+
+  [[ -d "${NM_SRC}" ]] || return 0
+  for bdir in "${NM_TARAYICILAR[@]}"; do
+    [[ -d "${cfg}/${bdir}" ]] || continue
+    target="${cfg}/${bdir}/NativeMessagingHosts"
+    yap mkdir -p "${target}"
+    for name in "${NM_MANIFESTS[@]}"; do
+      src="${NM_SRC}/${name}"
+      dst="${target}/${name}"
+      [[ -f "${src}" ]] || continue
+      if ((DENEME)); then
+        printf '  [%s] native-messaging %s -> %s\n' "$(m deneme dry-run)" "${name}" "${dst}"
+        kurulu=$((kurulu + 1))
+        continue
+      fi
+      if python3 - "${src}" "${dst}" "${CRD_DIR}" <<'PY'
+import json, os, sys
+src, dst, crd_dir = sys.argv[1:4]
+with open(src, "r", encoding="utf-8") as f:
+    data = json.load(f)
+old_path = data.get("path", "")
+bin_name = os.path.basename(old_path)
+new_path = os.path.join(crd_dir, bin_name)
+if not bin_name or not os.access(new_path, os.X_OK):
+    sys.exit(2)
+data["path"] = new_path
+with open(dst + ".tmp", "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+os.replace(dst + ".tmp", dst)
+PY
+      then
+        kurulu=$((kurulu + 1))
+      fi
+    done
+  done
+  if ((kurulu > 0)); then
+    bilgi "$(m "tarayıcı Native Messaging manifestleri güncellendi" "browser Native Messaging manifests updated") (${kurulu})"
+  fi
+}
+
+yerel_mesaj_kaldir() {
+  local cfg="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  local bdir dst name
+
+  for bdir in "${NM_TARAYICILAR[@]}"; do
+    for name in "${NM_MANIFESTS[@]}"; do
+      dst="${cfg}/${bdir}/NativeMessagingHosts/${name}"
+      [[ -f "${dst}" ]] || continue
+      if ((DENEME)); then
+        printf '  [%s] rm -f %q\n' "$(m deneme dry-run)" "${dst}"
+        continue
+      fi
+      python3 - "${dst}" "${CRD_DIR}" <<'PY' || true
+import json, os, sys
+dst, crd_dir = sys.argv[1:3]
+try:
+    with open(dst, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+prefix = crd_dir.rstrip("/") + "/"
+if str(data.get("path", "")).startswith(prefix):
+    os.remove(dst)
+PY
+    done
+  done
+}
+
 birim_uret() {
   local sablon="$1"
   sed -e "s|@ROOT@|${ROOT}|g" -e "s|@USER@|$(id -un)|g" -e "s|@UID@|$(id -u)|g" "${sablon}"
@@ -311,6 +397,7 @@ kur() {
   if ((!DENEME)); then
     denetle || hata "$(m "derleme sonrası denetim geçmedi" "check after build failed")"
   fi
+  yerel_mesaj_kur
   if [[ "${o}" == gnome ]]; then
     birim_kur_gnome
   else
@@ -331,6 +418,7 @@ kaldir() {
     yap rm -f "${USER_UNIT}"
     yap systemctl --user daemon-reload
   fi
+  yerel_mesaj_kaldir
   yap rm -rf "${CACHE}" "${UNPACKED}"
   yap make -C "${ROOT}" clean
   bilgi "$(m "host kaydı (~/.config/chrome-remote-desktop) silinmedi; istemiyorsanız kendiniz silin" "host registration (~/.config/chrome-remote-desktop) was kept; delete it yourself if you want")"

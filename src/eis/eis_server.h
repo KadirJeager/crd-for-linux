@@ -8,6 +8,9 @@ int eis_client_fd(void);
 /* Portal, aygıt kurulmadan önce yakalamanın ölçüsünü bağlar.
  * NULL ise bölge Wayland seçiminden okunur. */
 void eis_server_set_capture_info(int (*stream_info)(struct crd_stream_info *out));
+void eis_server_set_capture_streams(
+    int (*stream_count)(void),
+    int (*stream_info_at)(int index, struct crd_stream_info *out));
 /* Her çağrı yeni bir istemci soketi döner. Çağıran kapatır. */
 int eis_open_client_fd(void);
 

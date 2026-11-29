@@ -14,7 +14,7 @@ Google'ın Linux'taki Chrome Remote Desktop host'u normalde ayrı bir sanal X ot
 | Sway, river, labwc, niri, Wayfire (wlroots) | **Test edilmedi.** Aynı Wayland protokollerini kullandığı için çalışması beklenir. |
 | KDE Plasma 6 (KWin) | **Yazıldı, test edilmedi.** Yakalama KWin'in kendi ekran yayınıyla (`zkde_screencast`), giriş `fake_input` ile, pano aynı. Karşılama ekranı (SDDM) ve girişte kesintisiz geçiş yok. |
 | GNOME (Mutter) | **Test edilmedi.** CRD host'u GNOME'da Mutter'ın kendi uzak masaüstü arayüzünü kullanır; `kur.sh` onu açık oturumda başlatan bir kullanıcı birimi kurar. Karşılama ekranı (GDM) desteklenmez. |
-| Birden çok monitör | Henüz yok: tek çıktı aktarılır (`CRD_OUTPUT` ile seçilir). |
+| Birden çok monitör | **Yazıldı, çoklu monitör test edilmedi; tek monitör doğrulandı.** Tüm etkin Wayland çıktılarını paylaşır (`CRD_OUTPUT` tek çıktıya daraltır). |
 | Dosya aktarımı | Henüz yok. |
 
 Ortamlara göre ayrıntılar ve kaynaklar: [docs/DE-TASARIM.md](docs/DE-TASARIM.md).
@@ -88,13 +88,13 @@ Kaldırmak için:
 
 | Değişken | Anlamı |
 |---|---|
-| `CRD_OUTPUT` | Aktarılacak çıktının adı (ör. `HDMI-A-1`). Verilmezse tek çıktı, birden çoksa mantıksal 0,0'daki çıktı. |
+| `CRD_OUTPUT` | Yalnız tek çıktıyı paylaşmak için adı (ör. `HDMI-A-1`). Verilmezse mantıksal 0,0 birincil olmak üzere tüm etkin çıktılar paylaşılır. |
 
 Klavye düzeni kompozitörün etkin haritasından okunur; ayrıca ayar gerekmez.
 
 ## Bilinen sınırlar
 
-- Tek monitör aktarılır.
+- Çoklu monitör akış ve giriş desteği yazıldı (yakalama, portal, EIS, sanal işaretçi); canlı doğrulama tek monitörlü Hyprland'da yapıldı.
 - Host, ekranı paylaşılan kullanıcı adına çalışır; karşılama ekranında görüntü almak için karşılama kompozitörünün soketine ACL ile erişim verilir.
 - Ekran boyutu bağlantı sırasında değişirse akış yeniden kurulur; bu yol test edilmedi.
 - İstemcinin ekran klavyesi (Esc, F tuşları, Ctrl, Win, Alt olan panel) boş açılır. İstemci tuşları host'un gönderdiği klavye düzeninden çizer; CRD host'unun portal yolu düzen izleyicisini giriş oturumuna hiç bağlamaz (Chromium'da `PortalInteractionStrategy::CreateKeyboardLayoutMonitor`; GNOME yolu `SetKeyboardLayoutMonitor` çağırır), bu yüzden hep boş düzen gider. Sorun Google'ın host'unda, bu projede değil. Telefonun kendi klavyesiyle yazmak çalışır.

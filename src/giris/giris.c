@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <linux/input-event-codes.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@
 
 struct output_slot {
 	struct wl_output *output;
+	struct zwlr_virtual_pointer_v1 *vptr;
 	struct giris_output info;
 	int have_mode;
 	int have_name;
@@ -46,13 +48,13 @@ static struct {
 	   KWin sandbox'sız istemciye açar; authenticate bir kez gider. */
 	struct org_kde_kwin_fake_input *fake;
 	int fake_authed;
-	struct zwlr_virtual_pointer_v1 *vptr;
 	struct zwp_virtual_keyboard_v1 *vkbd;
 	int keymap_sent;
 
 	struct output_slot outputs[MAX_OUTPUTS];
 	int noutputs;
 	int chosen;
+	int active_output;
 	struct giris_global globals[MAX_GLOBALS];
 	int nglobals;
 
@@ -82,38 +84,68 @@ static void set_error(const char *msg)
 	snprintf(g.error, sizeof(g.error), "%s", msg);
 }
 
-static struct output_slot *selected_output(void)
+static int normalize_output_idx(int idx)
 {
-	if (g.chosen < 0 || g.chosen >= g.noutputs) {
-		return NULL;
+	if (idx >= 0 && idx < g.noutputs && g.outputs[idx].output) {
+		return idx;
 	}
-	return &g.outputs[g.chosen];
+	if (g.active_output >= 0 && g.active_output < g.noutputs &&
+	    g.outputs[g.active_output].output) {
+		return g.active_output;
+	}
+	if (g.chosen >= 0 && g.chosen < g.noutputs && g.outputs[g.chosen].output) {
+		return g.chosen;
+	}
+	return -1;
 }
 
-/* Yakalama ile aynı kural: crd_cikti_bul. Mantıksal konum ve boyut
- * wl_output modunun üzerine yazılır; sanal işaretçi o çıktıya bağlanır. */
+static struct output_slot *slot_for(int idx)
+{
+	int norm = normalize_output_idx(idx);
+
+	if (norm < 0) {
+		return NULL;
+	}
+	return &g.outputs[norm];
+}
+
+/* Yakalama ile aynı kural: crd_cikti_listele. Her çıktının mantıksal konum
+ * ve boyutu wl_output modunun üzerine yazılır; sanal işaretçi kendi çıktısına
+ * bağlanır ve birincil çıktı g.chosen olur. */
 static int choose_output(void)
 {
-	struct crd_cikti chosen;
+	struct crd_cikti list[MAX_OUTPUTS];
+	int n;
 
-	if (crd_cikti_bul(&chosen) != 0) {
+	n = crd_cikti_listele(list, MAX_OUTPUTS);
+	if (n <= 0) {
 		set_error("çıktı seçilemedi");
 		return -ENOENT;
 	}
-	for (int i = 0; i < g.noutputs; i++) {
-		if (!g.outputs[i].have_name || !g.outputs[i].have_mode ||
-		    strcmp(g.outputs[i].info.name, chosen.name) != 0) {
-			continue;
+	g.chosen = -1;
+	g.active_output = -1;
+	for (int k = 0; k < n; k++) {
+		for (int i = 0; i < g.noutputs; i++) {
+			if (!g.outputs[i].have_name || !g.outputs[i].have_mode ||
+			    strcmp(g.outputs[i].info.name, list[k].name) != 0) {
+				continue;
+			}
+			g.outputs[i].info.x = list[k].x;
+			g.outputs[i].info.y = list[k].y;
+			g.outputs[i].info.width = list[k].width;
+			g.outputs[i].info.height = list[k].height;
+			if (g.chosen < 0) {
+				g.chosen = i;
+				g.active_output = i;
+			}
+			break;
 		}
-		g.outputs[i].info.x = chosen.x;
-		g.outputs[i].info.y = chosen.y;
-		g.outputs[i].info.width = chosen.width;
-		g.outputs[i].info.height = chosen.height;
-		g.chosen = i;
-		return 0;
 	}
-	set_error("seçilen çıktının wl_output kaydı yok");
-	return -ENOENT;
+	if (g.chosen < 0) {
+		set_error("seçilen çıktının wl_output kaydı yok");
+		return -ENOENT;
+	}
+	return 0;
 }
 
 static int record_push(const struct giris_rec *rec)
@@ -165,24 +197,27 @@ static void count_request(void)
 	g.wl_input_requests++;
 }
 
-static int ensure_pointer(void)
+static struct zwlr_virtual_pointer_v1 *ensure_pointer_for(int output_idx, int *err)
 {
 	struct output_slot *slot;
 
-	if (g.vptr) {
-		return 0;
-	}
-	slot = selected_output();
+	*err = 0;
+	slot = slot_for(output_idx);
 	if (!g.pointer_mgr || !g.seat || !slot || !slot->output) {
-		return -ENODEV;
+		*err = -ENODEV;
+		return NULL;
+	}
+	if (slot->vptr) {
+		return slot->vptr;
 	}
 	count_request();
-	g.vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
+	slot->vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
 	    g.pointer_mgr, g.seat, slot->output);
-	if (!g.vptr) {
-		return -EIO;
+	if (!slot->vptr) {
+		*err = -EIO;
+		return NULL;
 	}
-	return 0;
+	return slot->vptr;
 }
 
 static int ensure_keyboard(void)
@@ -249,7 +284,7 @@ static int marshal_fake(const struct giris_rec *rec)
 	}
 	switch (rec->kind) {
 	case GIRIS_REC_MOTION_ABSOLUTE:
-		slot = selected_output();
+		slot = slot_for(rec->output_idx);
 		if (!slot) {
 			return -ENODEV;
 		}
@@ -291,6 +326,7 @@ static int marshal_fake(const struct giris_rec *rec)
 /* Canlı dal. Kapı kapalıyken submit() buraya girmez. */
 static int marshal(const struct giris_rec *rec)
 {
+	struct zwlr_virtual_pointer_v1 *vptr;
 	int rc;
 
 	if (!g.live) {
@@ -302,75 +338,91 @@ static int marshal(const struct giris_rec *rec)
 
 	switch (rec->kind) {
 	case GIRIS_REC_MOTION_ABSOLUTE:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_motion_absolute(g.vptr, rec->time_ms, rec->x,
-		                                         rec->y, rec->x_extent,
-		                                         rec->y_extent);
+		/* Piksel merkezini (2*x+1)/(2*N) gönder. Hyprland (double)x/N * N
+		   çarpımında IEEE-754 kesmesiyle (int32_t) 22 X / 19 Y değerinde
+		   1 piksel düşürür; 2560x1600 gibi ölçekli akışta bu 2 px sapma
+		   yapıp CRD RemoteInputFilter 2 sn kilidini tetikler. */
+		if (rec->x_extent > 0 && rec->y_extent > 0 &&
+		    rec->x_extent <= UINT32_MAX / 2u &&
+		    rec->y_extent <= UINT32_MAX / 2u) {
+			uint32_t cx = rec->x < rec->x_extent ? rec->x * 2u + 1u
+			                                     : rec->x_extent * 2u - 1u;
+			uint32_t cy = rec->y < rec->y_extent ? rec->y * 2u + 1u
+			                                     : rec->y_extent * 2u - 1u;
+			zwlr_virtual_pointer_v1_motion_absolute(
+			    vptr, rec->time_ms, cx, cy, rec->x_extent * 2u,
+			    rec->y_extent * 2u);
+		} else {
+			zwlr_virtual_pointer_v1_motion_absolute(
+			    vptr, rec->time_ms, rec->x, rec->y, rec->x_extent,
+			    rec->y_extent);
+		}
 		break;
 	case GIRIS_REC_MOTION:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_motion(g.vptr, rec->time_ms,
+		zwlr_virtual_pointer_v1_motion(vptr, rec->time_ms,
 		                               wl_fixed_from_double(rec->dx),
 		                               wl_fixed_from_double(rec->dy));
 		break;
 	case GIRIS_REC_BUTTON:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_button(g.vptr, rec->time_ms, rec->button,
+		zwlr_virtual_pointer_v1_button(vptr, rec->time_ms, rec->button,
 		                               rec->state);
 		break;
 	case GIRIS_REC_AXIS_DISCRETE:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_axis_discrete(g.vptr, rec->time_ms, rec->axis,
+		zwlr_virtual_pointer_v1_axis_discrete(vptr, rec->time_ms, rec->axis,
 		                                      rec->axis_fixed, rec->discrete);
 		break;
 	case GIRIS_REC_AXIS:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_axis(g.vptr, rec->time_ms, rec->axis,
+		zwlr_virtual_pointer_v1_axis(vptr, rec->time_ms, rec->axis,
 		                             rec->axis_fixed);
 		break;
 	case GIRIS_REC_AXIS_SOURCE:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_axis_source(g.vptr, rec->axis_source);
+		zwlr_virtual_pointer_v1_axis_source(vptr, rec->axis_source);
 		break;
 	case GIRIS_REC_AXIS_STOP:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_axis_stop(g.vptr, rec->time_ms, rec->axis);
+		zwlr_virtual_pointer_v1_axis_stop(vptr, rec->time_ms, rec->axis);
 		break;
 	case GIRIS_REC_POINTER_FRAME:
-		rc = ensure_pointer();
-		if (rc != 0) {
+		vptr = ensure_pointer_for(rec->output_idx, &rc);
+		if (!vptr) {
 			return rc;
 		}
 		count_request();
-		zwlr_virtual_pointer_v1_frame(g.vptr);
+		zwlr_virtual_pointer_v1_frame(vptr);
 		break;
 	case GIRIS_REC_MODIFIERS:
 		rc = ensure_keyboard();
@@ -417,6 +469,7 @@ static int emit_axis_pair(uint32_t time_ms, uint32_t axis, enum giris_rec_kind k
 
 	memset(&rec, 0, sizeof(rec));
 	rec.kind = kind;
+	rec.output_idx = g.active_output;
 	rec.time_ms = time_ms;
 	rec.axis = axis;
 	rec.axis_value = value;
@@ -430,6 +483,7 @@ static int emit_axis_pair(uint32_t time_ms, uint32_t axis, enum giris_rec_kind k
 	/* Hyprland 0.56.2 axis_source'u son eksene yazar; kaynak eksenden sonra gider. */
 	memset(&rec, 0, sizeof(rec));
 	rec.kind = GIRIS_REC_AXIS_SOURCE;
+	rec.output_idx = g.active_output;
 	rec.time_ms = time_ms;
 	rec.axis = axis;
 	rec.axis_source = source;
@@ -456,6 +510,10 @@ static int emit_scroll_component(uint32_t time_ms, uint32_t axis, double amount,
 		clicks = v120 / GIRIS_SCROLL_STEP_V120;
 		units = (double)v120 / (double)GIRIS_SCROLL_STEP_V120 *
 		        GIRIS_SCROLL_STEP_UNITS;
+		if (clicks == 0 && v120 != 0) {
+			return emit_axis_pair(time_ms, axis, GIRIS_REC_AXIS, units,
+			                      0, WL_POINTER_AXIS_SOURCE_WHEEL);
+		}
 		return emit_axis_pair(time_ms, axis, GIRIS_REC_AXIS_DISCRETE, units,
 		                      clicks, WL_POINTER_AXIS_SOURCE_WHEEL);
 	}
@@ -469,6 +527,7 @@ static int emit_axis_stop(uint32_t time_ms, uint32_t axis, int cancel)
 
 	memset(&rec, 0, sizeof(rec));
 	rec.kind = GIRIS_REC_AXIS_STOP;
+	rec.output_idx = g.active_output;
 	rec.time_ms = time_ms;
 	rec.axis = axis;
 	rec.state = cancel ? 1u : 0u;
@@ -569,6 +628,21 @@ static struct eis_region *region_containing(struct eis_device *device, double x,
 	}
 }
 
+static int match_output_for_region(struct eis_region *region)
+{
+	const char *mapping = eis_region_get_mapping_id(region);
+
+	if (mapping && mapping[0] != '\0') {
+		for (int i = 0; i < g.noutputs; i++) {
+			if (g.outputs[i].have_name && g.outputs[i].output &&
+			    strcmp(g.outputs[i].info.name, mapping) == 0) {
+				return i;
+			}
+		}
+	}
+	return normalize_output_idx(g.chosen);
+}
+
 static int handle_absolute(struct eis_event *event)
 {
 	struct eis_device *device = eis_event_get_device(event);
@@ -582,6 +656,7 @@ static int handle_absolute(struct eis_event *event)
 	uint32_t origin_y;
 	uint32_t width;
 	uint32_t height;
+	int out_idx;
 
 	if (!device) {
 		return -EINVAL;
@@ -606,8 +681,13 @@ static int handle_absolute(struct eis_event *event)
 		return -ERANGE;
 	}
 
+	out_idx = match_output_for_region(region);
+	if (out_idx >= 0) {
+		g.active_output = out_idx;
+	}
 	memset(&rec, 0, sizeof(rec));
 	rec.kind = GIRIS_REC_MOTION_ABSOLUTE;
+	rec.output_idx = out_idx;
 	rec.time_ms = event_time_ms(event);
 	rec.x = (uint32_t)(local_x + 0.5);
 	rec.y = (uint32_t)(local_y + 0.5);
@@ -632,6 +712,7 @@ static int handle_button(struct eis_event *event)
 	press = eis_event_button_get_is_press(event);
 	memset(&rec, 0, sizeof(rec));
 	rec.kind = GIRIS_REC_BUTTON;
+	rec.output_idx = g.active_output;
 	rec.time_ms = event_time_ms(event);
 	rec.button = eis_event_button_get_button(event);
 	rec.state = press ? WL_POINTER_BUTTON_STATE_PRESSED
@@ -1055,6 +1136,7 @@ static int handle_frame(struct eis_event *event)
 	}
 	memset(&rec, 0, sizeof(rec));
 	rec.kind = GIRIS_REC_POINTER_FRAME;
+	rec.output_idx = g.active_output;
 	rec.time_ms = event_time_ms(event);
 	rc = submit(&rec);
 	g.pointer_dirty = 0;
@@ -1066,6 +1148,20 @@ static int load_session_keymap(void);
 
 static void giris_drop_wayland(void)
 {
+	for (int i = 0; i < g.noutputs; i++) {
+		if (g.outputs[i].vptr) {
+			zwlr_virtual_pointer_v1_destroy(g.outputs[i].vptr);
+			g.outputs[i].vptr = NULL;
+		}
+		if (g.outputs[i].output) {
+			wl_output_destroy(g.outputs[i].output);
+			g.outputs[i].output = NULL;
+		}
+	}
+	if (g.vkbd) {
+		zwp_virtual_keyboard_v1_destroy(g.vkbd);
+		g.vkbd = NULL;
+	}
 	if (g.display)
 		wl_display_disconnect(g.display);
 	g.display = NULL;
@@ -1073,9 +1169,11 @@ static void giris_drop_wayland(void)
 	g.seat = NULL;
 	g.pointer_mgr = NULL;
 	g.keyboard_mgr = NULL;
-	g.vptr = NULL;
-	g.vkbd = NULL;
+	g.fake = NULL;
+	g.fake_authed = 0;
 	g.keymap_sent = 0;
+	g.chosen = -1;
+	g.active_output = -1;
 	g.noutputs = 0;
 	g.nglobals = 0;
 	memset(g.outputs, 0, sizeof g.outputs);
@@ -1154,6 +1252,7 @@ int giris_handle_ei_event(struct eis_event *event)
 	case EIS_EVENT_POINTER_MOTION:
 		memset(&rec, 0, sizeof(rec));
 		rec.kind = GIRIS_REC_MOTION;
+		rec.output_idx = g.active_output;
 		rec.time_ms = event_time_ms(event);
 		rec.dx = eis_event_pointer_get_dx(event);
 		rec.dy = eis_event_pointer_get_dy(event);
@@ -1541,6 +1640,7 @@ int giris_init(void)
 	}
 	memset(&g, 0, sizeof(g));
 	g.chosen = -1;
+	g.active_output = -1;
 	rc = connect_wayland();
 	if (rc != 0) {
 		return rc;
@@ -1579,6 +1679,7 @@ static void release_held_live(void)
 
 		memset(&rec, 0, sizeof(rec));
 		rec.kind = GIRIS_REC_BUTTON;
+		rec.output_idx = g.active_output;
 		rec.button = button;
 		rec.state = WL_POINTER_BUTTON_STATE_RELEASED;
 		g.pointer_dirty = 1;
@@ -1587,6 +1688,7 @@ static void release_held_live(void)
 	if (g.pointer_dirty) {
 		memset(&rec, 0, sizeof(rec));
 		rec.kind = GIRIS_REC_POINTER_FRAME;
+		rec.output_idx = g.active_output;
 		submit(&rec);
 		g.pointer_dirty = 0;
 	}
@@ -1600,15 +1702,15 @@ void giris_fini(void)
 	}
 	g.nheld_keys = 0;
 	g.nheld_buttons = 0;
-	if (g.vptr) {
-		zwlr_virtual_pointer_v1_destroy(g.vptr);
-		g.vptr = NULL;
-	}
 	if (g.vkbd) {
 		zwp_virtual_keyboard_v1_destroy(g.vkbd);
 		g.vkbd = NULL;
 	}
 	for (int i = 0; i < g.noutputs; i++) {
+		if (g.outputs[i].vptr) {
+			zwlr_virtual_pointer_v1_destroy(g.outputs[i].vptr);
+			g.outputs[i].vptr = NULL;
+		}
 		if (g.outputs[i].output) {
 			wl_output_destroy(g.outputs[i].output);
 			g.outputs[i].output = NULL;

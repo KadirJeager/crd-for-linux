@@ -10,6 +10,8 @@ struct crd_stream_info {
 };
 
 int capture_init(void);
+int capture_stream_count(void);
+int capture_stream_info_at(int index, struct crd_stream_info *out);
 int capture_stream_info(struct crd_stream_info *out);
 int capture_open_pipewire_remote(void);
 

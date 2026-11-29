@@ -209,7 +209,7 @@ static int is_default_name(const char *name)
 }
 
 int cursor_theme_copy(int width, int height, int hotspot_x, int hotspot_y,
-		      uint8_t *dst, int dst_stride)
+		      uint8_t *dst, int dst_stride, int *out_hx, int *out_hy)
 {
 	unsigned int size;
 	int i, chosen = -1, distinct = 0;
@@ -230,30 +230,45 @@ int cursor_theme_copy(int width, int height, int hotspot_x, int hotspot_y,
 		    T.shapes[i].hx == hotspot_x && T.shapes[i].hy == hotspot_y)
 			match[nmatch++] = i;
 	}
-	if (nmatch == 0)
-		return -1;
 
-	for (i = 0; i < nmatch; i++) {
-		int j, seen = 0;
-		for (j = 0; j < i; j++) {
-			if (same_pixels(&T.shapes[match[i]], &T.shapes[match[j]])) {
-				seen = 1;
-				break;
-			}
-		}
-		if (!seen)
-			distinct++;
-	}
-
-	if (distinct == 1) {
-		chosen = match[0];
-	} else {
-		/* Aynı sıcak noktayı paylaşan farklı şekiller var.
-		 * Hyprland masaüstü imleci default/left_ptr. Başka bir ada
-		 * tahmin yürütülmez. */
+	if (nmatch > 0) {
 		for (i = 0; i < nmatch; i++) {
-			if (is_default_name(T.shapes[match[i]].name)) {
-				chosen = match[i];
+			int j, seen = 0;
+			for (j = 0; j < i; j++) {
+				if (same_pixels(&T.shapes[match[i]], &T.shapes[match[j]])) {
+					seen = 1;
+					break;
+				}
+			}
+			if (!seen)
+				distinct++;
+		}
+
+		if (distinct == 1) {
+			chosen = match[0];
+		} else {
+			/* Aynı sıcak noktayı paylaşan farklı şekiller varsa sırayla
+			 * default/left_ptr, text, pointer dene; hiçbiri yoksa ilk eşleşen. */
+			static const char *const prefs[] = { "default", "left_ptr", "text", "pointer" };
+			size_t p;
+
+			for (p = 0; p < sizeof prefs / sizeof prefs[0] && chosen < 0; p++) {
+				for (i = 0; i < nmatch; i++) {
+					if (strcmp(T.shapes[match[i]].name, prefs[p]) == 0) {
+						chosen = match[i];
+						break;
+					}
+				}
+			}
+			if (chosen < 0)
+				chosen = match[0];
+		}
+	} else {
+		/* İstenen boyut+sıcak nokta eşleşmezse aynı boyutta default/left_ptr yedeği. */
+		for (i = 0; i < T.nshapes; i++) {
+			if (T.shapes[i].w == width && T.shapes[i].h == height &&
+			    is_default_name(T.shapes[i].name)) {
+				chosen = i;
 				break;
 			}
 		}
@@ -266,5 +281,9 @@ int cursor_theme_copy(int width, int height, int hotspot_x, int hotspot_y,
 		       T.shapes[chosen].px + (size_t)i * (size_t)width * 4,
 		       (size_t)width * 4);
 	}
+	if (out_hx)
+		*out_hx = T.shapes[chosen].hx;
+	if (out_hy)
+		*out_hy = T.shapes[chosen].hy;
 	return 0;
 }
