@@ -36,6 +36,7 @@ stack_runtime=""
 stack_dbus=""
 current_key=""
 host_born=0
+headless_active=0
 
 log() {
   printf '%s %s\n' "$(date -Iseconds)" "$*" | tee -a "${LOG}" >&2
@@ -246,9 +247,55 @@ publish_ekran() {
   chmod 0644 /run/crd-for-linux/ekran
 }
 
+hypr_sig() {
+  local runtime="$1"
+  local dir
+  dir="$(ls -1dt "${runtime}"/hypr/*/ 2>/dev/null | head -n 1 || true)"
+  dir="${dir%/}"
+  [[ -n "${dir}" && -S "${dir}/.socket.sock" ]] || return 1
+  printf '%s\n' "${dir##*/}"
+}
+
+ensure_hypr_output() {
+  local user="$1" runtime="$2"
+  command -v hyprctl >/dev/null 2>&1 || return 0
+  local sig
+  sig="$(hypr_sig "${runtime}")" || return 0
+  local json names
+  json="$(runuser -u "${user}" -- env \
+    XDG_RUNTIME_DIR="${runtime}" \
+    HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
+    hyprctl monitors -j 2>/dev/null || true)"
+  [[ -n "${json}" ]] || return 0
+  names="$(printf '%s\n' "${json}" | sed -n 's/^[[:space:]]*"name":[[:space:]]*"\([^"]*\)".*/\1/p')"
+  if [[ -z "${names}" ]]; then
+    if runuser -u "${user}" -- env \
+      XDG_RUNTIME_DIR="${runtime}" \
+      HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
+      hyprctl output create headless CRD-HEADLESS >/dev/null 2>&1; then
+      headless_active=1
+      log "monitör yok, sanal çıktı oluşturuldu (CRD-HEADLESS, ${user})"
+      sleep 0.3
+    fi
+  elif printf '%s\n' "${names}" | grep -qx 'CRD-HEADLESS' && \
+       printf '%s\n' "${names}" | grep -qv '^CRD-HEADLESS$'; then
+    if runuser -u "${user}" -- env \
+      XDG_RUNTIME_DIR="${runtime}" \
+      HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
+      hyprctl output remove CRD-HEADLESS >/dev/null 2>&1; then
+      headless_active=0
+      log "fiziksel monitör geldi, sanal çıktı kaldırıldı (CRD-HEADLESS, ${user})"
+    fi
+  elif ! printf '%s\n' "${names}" | grep -qx 'CRD-HEADLESS'; then
+    headless_active=0
+  fi
+}
+
 start_stack() {
   local user="$1" uid="$2" runtime="$3" dbus="$4" wl="$5" sid="$6"
   local json pulse="" pw_dir="" abs_wl="" proxy_dbus="" display=""
+
+  ensure_hypr_output "${user}" "${runtime}"
 
   json="$(host_json)" || {
     log "host json yok"
@@ -410,6 +457,9 @@ seat_user="" seat_uid="" seat_runtime="" seat_wl="" seat_sid="" seat_dbus=""
 
 while true; do
   if read_seat; then
+    if [[ "${headless_active}" == "1" ]]; then
+      ensure_hypr_output "${seat_user}" "${seat_runtime}"
+    fi
     key="${seat_uid}:${seat_wl}:${seat_sid}"
     host_up=0
     if [[ -n "${host_pid}" ]] && kill -0 "${host_pid}" 2>/dev/null; then

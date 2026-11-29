@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,12 @@
 #include <xkbcommon/xkbcommon.h>
 
 static char keymap_source[768];
+
+static pthread_mutex_t published_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *published_text;
+static size_t published_size;
+static char published_source[768];
+static unsigned published_generation;
 
 const char *
 eis_xkb_keymap_source(void)
@@ -652,6 +659,67 @@ crd_xkb_keymap_from_session(struct xkb_context *ctx, struct xkb_keymap **out, ch
 }
 
 int
+eis_xkb_publish_keymap(const char *text, size_t size, const char *source)
+{
+	char *copy;
+
+	if (!text || size < 2 || text[size - 1] != '\0') {
+		return -EINVAL;
+	}
+	pthread_mutex_lock(&published_mu);
+	if (published_text && published_size == size && memcmp(published_text, text, size) == 0) {
+		pthread_mutex_unlock(&published_mu);
+		return 0;
+	}
+	copy = malloc(size);
+	if (!copy) {
+		pthread_mutex_unlock(&published_mu);
+		return -ENOMEM;
+	}
+	memcpy(copy, text, size);
+	free(published_text);
+	published_text = copy;
+	published_size = size;
+	snprintf(published_source, sizeof published_source, "%s", source ? source : "");
+	published_generation++;
+	pthread_mutex_unlock(&published_mu);
+	return 0;
+}
+
+unsigned
+eis_xkb_keymap_generation(void)
+{
+	unsigned generation;
+
+	pthread_mutex_lock(&published_mu);
+	generation = published_generation;
+	pthread_mutex_unlock(&published_mu);
+	return generation;
+}
+
+/* Yayımlanan metnin kopyası; yoksa *out NULL kalır. */
+static int
+copy_published(char **out, size_t *size)
+{
+	int ret = 0;
+
+	*out = NULL;
+	pthread_mutex_lock(&published_mu);
+	if (published_text) {
+		*out = malloc(published_size);
+		if (*out) {
+			memcpy(*out, published_text, published_size);
+			*size = published_size;
+			snprintf(keymap_source, sizeof keymap_source, "%s", published_source);
+		} else {
+			ret = -ENOMEM;
+		}
+	}
+	pthread_mutex_unlock(&published_mu);
+	return ret;
+}
+
+int
 eis_xkb_attach_to_device(struct eis_device *device)
 {
 	struct xkb_context *xkb_ctx = NULL;
@@ -662,23 +730,30 @@ eis_xkb_attach_to_device(struct eis_device *device)
 	int ret = -EIO;
 	struct eis_keymap *eis_km = NULL;
 
-	xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	if (!xkb_ctx) {
-		return -ENOMEM;
+	ret = copy_published(&xkb_text, &xkb_size);
+	if (ret != 0) {
+		return ret;
 	}
-	ret = crd_xkb_keymap_from_session(xkb_ctx, &keymap, keymap_source, sizeof keymap_source);
-	if (ret != 0 || !keymap) {
-		ret = ret != 0 ? ret : -EINVAL;
-		goto out;
+	if (!xkb_text) {
+		xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+		if (!xkb_ctx) {
+			return -ENOMEM;
+		}
+		ret = crd_xkb_keymap_from_session(xkb_ctx, &keymap, keymap_source,
+						  sizeof keymap_source);
+		if (ret != 0 || !keymap) {
+			ret = ret != 0 ? ret : -EINVAL;
+			goto out;
+		}
+
+		xkb_text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+		if (!xkb_text || xkb_text[0] == '\0') {
+			ret = -EINVAL;
+			goto out;
+		}
+		xkb_size = strlen(xkb_text) + 1;
 	}
 
-	xkb_text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-	if (!xkb_text || xkb_text[0] == '\0') {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	xkb_size = strlen(xkb_text) + 1;
 	ret = write_keymap_to_memfd(xkb_text, xkb_size, &xkb_fd);
 	if (ret != 0) {
 		goto out;

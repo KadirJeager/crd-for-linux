@@ -88,6 +88,39 @@ static pthread_mutex_t g_eis_mu = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool g_dispatch_running;
 static atomic_bool g_initialized;
 
+/* Aygıtı olan istemciler; harita kuşağı değişince aygıtları yeniden kurulur. */
+#define CRD_EIS_MAX_CLIENTS 8
+static struct eis_client *g_bound[CRD_EIS_MAX_CLIENTS];
+static unsigned g_device_generation;
+
+static void
+bound_add(struct eis_client *client)
+{
+	for (size_t i = 0; i < CRD_EIS_MAX_CLIENTS; i++) {
+		if (g_bound[i] == client) {
+			return;
+		}
+	}
+	for (size_t i = 0; i < CRD_EIS_MAX_CLIENTS; i++) {
+		if (!g_bound[i]) {
+			g_bound[i] = eis_client_ref(client);
+			return;
+		}
+	}
+	fprintf(stderr, "crd-eis: istemci listesi dolu, harita değişimi bu istemciye gitmez\n");
+}
+
+static void
+bound_remove(struct eis_client *client)
+{
+	for (size_t i = 0; i < CRD_EIS_MAX_CLIENTS; i++) {
+		if (g_bound[i] == client) {
+			eis_client_unref(g_bound[i]);
+			g_bound[i] = NULL;
+		}
+	}
+}
+
 static bool
 seat_bind_wants_device(struct eis_event *event)
 {
@@ -108,8 +141,9 @@ seat_bind_wants_device(struct eis_event *event)
 	return false;
 }
 
+/* Aygıtı kurar ama eklemez; çağıran eis_device_add ile yayımlar. */
 static struct eis_device *
-create_bound_device(struct eis_seat *seat, bool with_text)
+new_bound_device(struct eis_seat *seat, bool with_text)
 {
 	struct eis_device *device;
 	struct eis_region *region;
@@ -164,9 +198,59 @@ create_bound_device(struct eis_seat *seat, bool with_text)
 		eis_device_unref(device);
 		return NULL;
 	}
-
-	eis_device_add(device);
 	return device;
+}
+
+static struct eis_device *
+create_bound_device(struct eis_seat *seat, bool with_text)
+{
+	struct eis_device *device;
+
+	g_device_generation = eis_xkb_keymap_generation();
+	device = new_bound_device(seat, with_text);
+	if (device) {
+		eis_device_add(device);
+	}
+	return device;
+}
+
+/* Masaüstü değişince sanal klavye yeni haritayı yayımlar. CRD metni tuşa
+ * aygıtın haritasıyla çevirir, harita aygıt eklenirken sabitlenir; bu yüzden
+ * aygıt aynı yetenekle yeni haritayla yeniden eklenir. Kurulamazsa eskisi kalır. */
+static void
+refresh_devices(void)
+{
+	unsigned generation = eis_xkb_keymap_generation();
+
+	if (generation == g_device_generation) {
+		return;
+	}
+	g_device_generation = generation;
+	for (size_t i = 0; i < CRD_EIS_MAX_CLIENTS; i++) {
+		struct eis_client *client = g_bound[i];
+		struct eis_device *old;
+		struct eis_device *fresh;
+
+		if (!client) {
+			continue;
+		}
+		old = eis_client_get_user_data(client);
+		if (!old) {
+			continue;
+		}
+		fresh = new_bound_device(eis_device_get_seat(old),
+					 eis_device_has_capability(old, EIS_DEVICE_CAP_TEXT));
+		if (!fresh) {
+			fprintf(stderr, "crd-eis: yeni haritayla aygıt kurulamadı, eskisi kalıyor\n");
+			continue;
+		}
+		eis_device_remove(old);
+		eis_device_unref(old);
+		eis_device_add(fresh);
+		eis_client_set_user_data(client, fresh);
+		fprintf(stderr, "crd-eis: aygıt yeni klavye haritasıyla yeniden eklendi: %s\n",
+			eis_xkb_keymap_source());
+	}
 }
 
 static void
@@ -212,6 +296,7 @@ handle_seat_bind(struct eis_event *event)
 		    seat, eis_event_seat_has_capability(event, EIS_DEVICE_CAP_TEXT));
 		if (device) {
 			eis_client_set_user_data(client, device);
+			bound_add(client);
 		}
 		return;
 	}
@@ -220,6 +305,7 @@ handle_seat_bind(struct eis_event *event)
 		eis_device_remove(existing);
 		eis_device_unref(existing);
 		eis_client_set_user_data(client, NULL);
+		bound_remove(client);
 	}
 }
 
@@ -289,6 +375,7 @@ process_eis_event(struct eis_event *event)
 			eis_device_unref(device);
 			eis_client_set_user_data(client, NULL);
 		}
+		bound_remove(client);
 		break;
 	}
 	default:
@@ -329,12 +416,13 @@ dispatch_main(void *arg)
 			}
 			break;
 		}
-		if (ready == 0) {
-			continue;
-		}
 		pthread_mutex_lock(&g_eis_mu);
-		eis_dispatch(g_eis);
-		drain_eis_events();
+		if (ready > 0) {
+			eis_dispatch(g_eis);
+			drain_eis_events();
+		}
+		/* Olay işlenirken yayımlanan harita olay kuyruğu dışında uygulanır. */
+		refresh_devices();
 		pthread_mutex_unlock(&g_eis_mu);
 	}
 

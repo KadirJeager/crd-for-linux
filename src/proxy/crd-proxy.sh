@@ -420,8 +420,23 @@ start_bus() {
 
   CRD_CANLI_GIRIS=1 spawn_logged "${STATE}/portal.pid" "${STATE}/portal.log" \
     "${portal_exec}" "${PRIVATE_ADDR}"
-  # capture_init ilk kareyi bekledikten sonra ada sahip çıkar.
-  if ! wait_until 400 portal_visible_on "${PRIVATE_ADDR}"; then
+  # capture_init ilk kareyi bekledikten sonra ada sahip çıkar; süreç öldüyse
+  # 20 saniye boşa bekleme.
+  local portal_pid
+  portal_pid="$(read_pid_file "${STATE}/portal.pid" || true)"
+  local portal_ok=0
+  local _
+  for _ in $(seq 1 400); do
+    if portal_visible_on "${PRIVATE_ADDR}"; then
+      portal_ok=1
+      break
+    fi
+    if [[ -n "${portal_pid}" ]] && ! kill -0 "${portal_pid}" 2>/dev/null; then
+      fail_start "köprü portal süreci kapandı"
+    fi
+    sleep 0.05
+  done
+  if [[ "${portal_ok}" -ne 1 ]]; then
     fail_start "köprü portal adını alamadı"
   fi
 

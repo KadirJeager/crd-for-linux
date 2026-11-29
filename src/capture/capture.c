@@ -919,13 +919,45 @@ static const struct wl_pointer_listener pointer_listener = {
 	.axis_discrete = on_pointer_axis_discrete,
 };
 
+static int setup_cursor_session(void)
+{
+	if (g.kwin || g.cursor_session || !g.cap_mgr || !g.source || !g.pointer)
+		return 0;
+	g.cursor_plane.is_cursor = 1;
+	g.cursor_session = ext_image_copy_capture_manager_v1_create_pointer_cursor_session(
+		g.cap_mgr, g.source, g.pointer);
+	if (!g.cursor_session) {
+		log_err("imleç oturumu kurulamadı");
+		return -1;
+	}
+	ext_image_copy_capture_cursor_session_v1_add_listener(
+		g.cursor_session, &cursor_listener, NULL);
+	g.cursor_plane.session = ext_image_copy_capture_cursor_session_v1_get_capture_session(
+		g.cursor_session);
+	if (!g.cursor_plane.session) {
+		log_err("imleç kare oturumu kurulamadı");
+		return -1;
+	}
+	ext_image_copy_capture_session_v1_add_listener(
+		g.cursor_plane.session, &session_listener, &g.cursor_plane);
+	return 0;
+}
+
 static void on_seat_caps(void *data, struct wl_seat *seat, uint32_t caps)
 {
 	(void)data;
 	if ((caps & WL_SEAT_CAPABILITY_POINTER) && !g.pointer) {
 		g.pointer = wl_seat_get_pointer(seat);
-		if (g.pointer)
+		if (g.pointer) {
 			wl_pointer_add_listener(g.pointer, &pointer_listener, NULL);
+			if (g.source && g.cap_mgr && !g.cursor_session) {
+				if (setup_cursor_session() == 0) {
+					fprintf(stderr, "crd-capture: işaretçi geldi, imleç oturumu açıldı\n");
+					if (g.display)
+						wl_display_flush(g.display);
+				}
+			}
+		}
 	}
 }
 
@@ -991,7 +1023,7 @@ static const struct wl_registry_listener registry_listener = {
 
 static int plane_capture(struct plane *p)
 {
-	if (g.stop || p->busy || p->stopped || !p->buffer)
+	if (g.stop || p->busy || p->stopped || !p->session || !p->buffer)
 		return -1;
 	p->frame = ext_image_copy_capture_session_v1_create_frame(p->session);
 	if (!p->frame)
@@ -2009,7 +2041,7 @@ static int setup_wayland(void)
 	}
 	/* ext-image-copy-capture tam değilse ve KWin akış arayüzü varsa KWin yolu. */
 	g.kwin = (!g.src_mgr || !g.cap_mgr) && g.kwin_sc != NULL;
-	if (!g.kwin && (!g.shm || !g.src_mgr || !g.cap_mgr || !g.pointer)) {
+	if (!g.kwin && (!g.shm || !g.src_mgr || !g.cap_mgr)) {
 		fprintf(stderr,
 			"crd-capture: eksik nesne shm=%d kaynak=%d yakalama=%d koltuk=%d işaretçi=%d çıkış=%d WAYLAND_DISPLAY=%s\n",
 			g.shm != NULL, g.src_mgr != NULL, g.cap_mgr != NULL, g.seat != NULL,
@@ -2082,20 +2114,12 @@ static int setup_wayland(void)
 	}
 	ext_image_copy_capture_session_v1_add_listener(g.screen.session, &session_listener, &g.screen);
 
-	g.cursor_plane.is_cursor = 1;
-	g.cursor_session = ext_image_copy_capture_manager_v1_create_pointer_cursor_session(
-		g.cap_mgr, g.source, g.pointer);
-	if (!g.cursor_session) {
-		log_err("imleç oturumu kurulamadı");
-		return -1;
+	if (g.pointer) {
+		if (setup_cursor_session() < 0)
+			return -1;
+	} else {
+		fprintf(stderr, "crd-capture: işaretçi yok, imleç oturumu ertelendi\n");
 	}
-	ext_image_copy_capture_cursor_session_v1_add_listener(g.cursor_session, &cursor_listener, NULL);
-	g.cursor_plane.session = ext_image_copy_capture_cursor_session_v1_get_capture_session(g.cursor_session);
-	if (!g.cursor_plane.session) {
-		log_err("imleç kare oturumu kurulamadı");
-		return -1;
-	}
-	ext_image_copy_capture_session_v1_add_listener(g.cursor_plane.session, &session_listener, &g.cursor_plane);
 
 	if (wl_display_roundtrip(g.display) < 0 || g.fatal) {
 		log_err(g.fatal_msg ? g.fatal_msg : "kısıt turu başarısız");

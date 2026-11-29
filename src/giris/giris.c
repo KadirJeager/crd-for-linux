@@ -1062,6 +1062,7 @@ static int handle_frame(struct eis_event *event)
 }
 
 static int connect_wayland(void);
+static int load_session_keymap(void);
 
 static void giris_drop_wayland(void)
 {
@@ -1121,6 +1122,14 @@ static int giris_follow_ekran(void)
 		giris_drop_wayland();
 		g.wl_name[0] = '\0';
 		return -EAGAIN;
+	}
+	/* Karşılamadan masaüstüne geçişte düzen değişebilir; sanal klavye
+	   haritayı yeni bağlantıda ilk tuşla gönderir (keymap_sent sıfır). */
+	if (load_session_keymap() != 0) {
+		fprintf(stderr, "crd-giris: %s haritası okunamadı, önceki kalıyor: %s\n", path,
+		        g.error);
+	} else {
+		fprintf(stderr, "crd-giris: %s klavye düzeni %s\n", path, g.layouts);
 	}
 	return 0;
 }
@@ -1393,10 +1402,15 @@ static void fill_layouts(struct xkb_keymap *keymap)
 	}
 }
 
+/* Haritayı o anki WAYLAND_DISPLAY'den okur. Başarısızsa eski harita kalır.
+ * Okuma, bu bağlantıda sanal klavyemiz tuş basmadan yapılmalı; kompozitör
+ * son etkin klavyenin haritasını verir ve o bizimki olabilir. */
 static int load_session_keymap(void)
 {
 	struct xkb_context *ctx = NULL;
 	struct xkb_keymap *keymap = NULL;
+	struct xkb_state *state = NULL;
+	char source[sizeof g.keymap_source];
 	char *text = NULL;
 	int ret = -EIO;
 
@@ -1405,7 +1419,7 @@ static int load_session_keymap(void)
 		set_error("xkb_context_new başarısız");
 		return -ENOMEM;
 	}
-	ret = crd_xkb_keymap_from_session(ctx, &keymap, g.keymap_source, sizeof g.keymap_source);
+	ret = crd_xkb_keymap_from_session(ctx, &keymap, source, sizeof source);
 	if (ret != 0 || !keymap) {
 		set_error("klavye haritası yüklenemedi");
 		ret = ret != 0 ? ret : -EINVAL;
@@ -1418,33 +1432,44 @@ static int load_session_keymap(void)
 		ret = -EINVAL;
 		goto out;
 	}
-	fill_layouts(keymap);
-	g.keymap = keymap;
-	keymap = NULL;
-	g.keymap_text = text;
-	text = NULL;
-	g.keymap_size = strlen(g.keymap_text) + 1;
-	g.xkb_state = xkb_state_new(g.keymap);
-	if (!g.xkb_state) {
+	state = xkb_state_new(keymap);
+	if (!state) {
 		set_error("xkb_state_new başarısız");
 		ret = -ENOMEM;
 		goto out;
 	}
+	ret = eis_xkb_publish_keymap(text, strlen(text) + 1, source);
+	if (ret != 0) {
+		set_error("klavye haritası EIS'e yayımlanamadı");
+		goto out;
+	}
+
+	if (g.xkb_state) {
+		xkb_state_unref(g.xkb_state);
+	}
+	if (g.keymap) {
+		xkb_keymap_unref(g.keymap);
+	}
+	free(g.keymap_text);
+	fill_layouts(keymap);
+	g.keymap = keymap;
+	keymap = NULL;
+	g.xkb_state = state;
+	state = NULL;
+	g.keymap_text = text;
+	text = NULL;
+	g.keymap_size = strlen(g.keymap_text) + 1;
+	snprintf(g.keymap_source, sizeof g.keymap_source, "%s", source);
+	g.mods_known = 0;
 	ret = 0;
 
 out:
 	free(text);
+	if (state) {
+		xkb_state_unref(state);
+	}
 	if (keymap) {
 		xkb_keymap_unref(keymap);
-	}
-	if (ret != 0) {
-		free(g.keymap_text);
-		g.keymap_text = NULL;
-		g.keymap_size = 0;
-		if (g.keymap) {
-			xkb_keymap_unref(g.keymap);
-			g.keymap = NULL;
-		}
 	}
 	if (ctx) {
 		xkb_context_unref(ctx);

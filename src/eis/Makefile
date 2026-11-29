@@ -19,7 +19,7 @@ eis_server.o: eis_server.c eis_server.h eis_keymap.h ../cikti/cikti.h ../capture
 	$(CC) $(CFLAGS) -pthread -I../cikti -I../capture -c eis_server.c -o $@
 
 eis_keymap.o: eis_keymap.c eis_keymap.h
-	$(CC) $(CFLAGS) $(shell pkg-config --cflags wayland-client xkbcommon) -c eis_keymap.c -o $@
+	$(CC) $(CFLAGS) -pthread $(shell pkg-config --cflags wayland-client xkbcommon) -c eis_keymap.c -o $@
 
 ../cikti/libcrd_cikti.a:
 	$(MAKE) -C ../cikti
