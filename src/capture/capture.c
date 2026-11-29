@@ -1126,14 +1126,16 @@ static int reconnect_wayland(void)
 			return -1;
 		}
 		pthread_mutex_unlock(&g.mu);
-		if (read_ekran_path(path, sizeof path) == 0 &&
-		    setenv("WAYLAND_DISPLAY", path, 1) == 0 &&
-		    setup_wayland() == 0) {
+		if (read_ekran_path(path, sizeof path) == 0)
+			setenv("WAYLAND_DISPLAY", path, 1);
+		if (setup_wayland() == 0) {
+			const char *wl = getenv("WAYLAND_DISPLAY");
 			pthread_mutex_lock(&g.mu);
 			g.fatal = 0;
 			g.fatal_msg = NULL;
 			pthread_mutex_unlock(&g.mu);
-			fprintf(stderr, "crd-capture: ekran yeniden bağlandı %s\n", path);
+			fprintf(stderr, "crd-capture: ekran yeniden bağlandı %s\n",
+				wl ? wl : "(varsayılan)");
 			return 0;
 		}
 		release_wayland_client();
@@ -1197,6 +1199,12 @@ static void *wayland_thread(void *arg)
 		}
 		if (wl_display_dispatch_pending(g.display) < 0) {
 			log_err("wayland olayları işlenemedi");
+			if (reconnect_wayland() != 0)
+				return NULL;
+			continue;
+		}
+		if (g.screen.stopped) {
+			log_err("ekran yakalama oturumu durdu, yeniden bağlanılıyor");
 			if (reconnect_wayland() != 0)
 				return NULL;
 			continue;
