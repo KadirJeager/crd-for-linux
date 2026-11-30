@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <linux/input-event-codes.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +30,7 @@ struct output_slot {
 	struct wl_output *output;
 	struct zwlr_virtual_pointer_v1 *vptr;
 	struct giris_output info;
+	uint32_t global_name;
 	int have_mode;
 	int have_name;
 };
@@ -38,6 +40,7 @@ static struct {
 	int live;
 	char error[256];
 	char wl_name[64];
+	int outputs_stale;
 
 	struct wl_display *display;
 	struct wl_registry *registry;
@@ -1180,6 +1183,7 @@ static void giris_drop_wayland(void)
 	g.nheld_keys = 0;
 	g.nheld_buttons = 0;
 	g.pointer_dirty = 0;
+	g.outputs_stale = 0;
 }
 
 static int read_ekran_path(char *path, size_t cap)
@@ -1203,16 +1207,46 @@ static int read_ekran_path(char *path, size_t cap)
 	return 0;
 }
 
+static void poll_wayland_nonblock(void)
+{
+	struct pollfd pfd;
+	int ret;
+
+	if (!g.display || wl_display_get_error(g.display) != 0)
+		return;
+	while (wl_display_prepare_read(g.display) != 0) {
+		if (wl_display_dispatch_pending(g.display) < 0)
+			return;
+	}
+	if (wl_display_flush(g.display) < 0 && errno != EAGAIN) {
+		wl_display_cancel_read(g.display);
+		return;
+	}
+	pfd.fd = wl_display_get_fd(g.display);
+	pfd.events = POLLIN;
+	pfd.revents = 0;
+	ret = poll(&pfd, 1, 0);
+	if (ret > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+		if (wl_display_read_events(g.display) >= 0)
+			wl_display_dispatch_pending(g.display);
+	} else {
+		wl_display_cancel_read(g.display);
+	}
+}
+
 static int giris_follow_ekran(void)
 {
 	char path[64];
 	int dead;
+	int session_changed;
 
 	if (read_ekran_path(path, sizeof path) != 0)
 		return 0;
-	dead = !g.display || wl_display_get_error(g.display) != 0;
+	poll_wayland_nonblock();
+	dead = !g.display || wl_display_get_error(g.display) != 0 || g.outputs_stale;
 	if (!dead && strcmp(path, g.wl_name) == 0)
 		return 0;
+	session_changed = (g.wl_name[0] == '\0' || strcmp(path, g.wl_name) != 0);
 	giris_drop_wayland();
 	if (setenv("WAYLAND_DISPLAY", path, 1) != 0)
 		return -errno;
@@ -1222,12 +1256,16 @@ static int giris_follow_ekran(void)
 		return -EAGAIN;
 	}
 	/* Karşılamadan masaüstüne geçişte düzen değişebilir; sanal klavye
-	   haritayı yeni bağlantıda ilk tuşla gönderir (keymap_sent sıfır). */
-	if (load_session_keymap() != 0) {
-		fprintf(stderr, "crd-giris: %s haritası okunamadı, önceki kalıyor: %s\n", path,
-		        g.error);
-	} else {
-		fprintf(stderr, "crd-giris: %s klavye düzeni %s\n", path, g.layouts);
+	   haritayı yeni bağlantıda ilk tuşla gönderir (keymap_sent sıfır).
+	   Aynı oturumdaki çıktı sök-takında kendi sanal klavyemizin haritasını
+	   geri okumamak için yalnız oturum yolu değişince harita yenilenir. */
+	if (session_changed) {
+		if (load_session_keymap() != 0) {
+			fprintf(stderr, "crd-giris: %s haritası okunamadı, önceki kalıyor: %s\n", path,
+			        g.error);
+		} else {
+			fprintf(stderr, "crd-giris: %s klavye düzeni %s\n", path, g.layouts);
+		}
 	}
 	return 0;
 }
@@ -1455,6 +1493,7 @@ static void registry_global(void *data, struct wl_registry *registry,
 		slot = &g.outputs[g.noutputs];
 		memset(slot, 0, sizeof(*slot));
 		slot->info.scale = 1;
+		slot->global_name = name;
 		slot->output =
 		    wl_registry_bind(registry, name, &wl_output_interface, bound);
 		if (!slot->output) {
@@ -1471,7 +1510,12 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
 {
 	(void)data;
 	(void)registry;
-	(void)name;
+	for (int i = 0; i < g.noutputs; i++) {
+		if (g.outputs[i].output && g.outputs[i].global_name == name) {
+			g.outputs_stale = 1;
+			break;
+		}
+	}
 }
 
 static const struct wl_registry_listener registry_listener = {

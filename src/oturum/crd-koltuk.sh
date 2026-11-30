@@ -42,6 +42,19 @@ log() {
   printf '%s %s\n' "$(date -Iseconds)" "$*" | tee -a "${LOG}" >&2
 }
 
+run_as_user_quiet() {
+  local user="$1"
+  shift
+  local uid gid
+  uid="$(id -u "${user}" 2>/dev/null)" || return 1
+  gid="$(id -g "${user}" 2>/dev/null)" || return 1
+  if command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid="${uid}" --regid="${gid}" --clear-groups -- env "$@"
+  else
+    runuser -u "${user}" -- env "$@"
+  fi
+}
+
 host_json() {
   local -a files=()
   shopt -s nullglob
@@ -256,46 +269,130 @@ hypr_sig() {
   printf '%s\n' "${dir##*/}"
 }
 
+has_drm_connected() {
+  local f status
+  shopt -s nullglob
+  for f in /sys/class/drm/card*-*/status; do
+    case "${f,,}" in
+      *writeback*) continue ;;
+    esac
+    read -r status < "${f}" 2>/dev/null || continue
+    if [[ "${status}" == "connected" ]]; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+hypr_monitor_names() {
+  local json="$1"
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "${json}" | jq -r '.[].name // empty' 2>/dev/null || true
+  else
+    printf '%s\n' "${json}" | sed -n 's/^    "name":[[:space:]]*"\([^"]*\)".*/\1/p'
+  fi
+}
+
+hypr_monitor_scale() {
+  local json="$1"
+  local target="$2"
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s\n' "${json}" | jq -r --arg n "${target}" \
+      '.[] | select(.name == $n) | .scale // empty' 2>/dev/null | head -n 1 || true
+  else
+    printf '%s\n' "${json}" | awk -v t="${target}" '
+      /^    "name":/ {
+        in_mon = 0
+        line = $0
+        sub(/^[^"]*"name":[[:space:]]*"/, "", line)
+        sub(/".*/, "", line)
+        if (line == t) in_mon = 1
+      }
+      in_mon && /^    "scale":/ {
+        val = $0
+        sub(/^[^:]*:[[:space:]]*/, "", val)
+        gsub(/[^0-9.]/, "", val)
+        print val
+        exit
+      }'
+  fi
+}
+
+set_headless_scale() {
+  local user="$1" runtime="$2" sig="$3" out_name="${4:-CRD-HEADLESS}"
+  local out
+  out="$(run_as_user_quiet "${user}" \
+    XDG_RUNTIME_DIR="${runtime}" \
+    HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
+    hyprctl eval "hl.monitor({ output = \"${out_name}\", mode = \"1920x1080@60\", position = \"auto\", scale = 1 })" 2>/dev/null || true)"
+  if [[ "${out}" != "ok" ]]; then
+    run_as_user_quiet "${user}" \
+      XDG_RUNTIME_DIR="${runtime}" \
+      HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
+      hyprctl keyword monitor "${out_name},1920x1080@60,auto,1" >/dev/null 2>&1 || true
+  fi
+}
+
 ensure_hypr_output() {
   local user="$1" runtime="$2"
   command -v hyprctl >/dev/null 2>&1 || return 0
   local sig
-  sig="$(hypr_sig "${runtime}")" || return 0
-  local json names
-  json="$(runuser -u "${user}" -- env \
+  sig="$(hypr_sig "${runtime}")" || return 1
+  local json names scale
+  json="$(run_as_user_quiet "${user}" \
     XDG_RUNTIME_DIR="${runtime}" \
     HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
     hyprctl monitors -j 2>/dev/null || true)"
-  [[ -n "${json}" ]] || return 0
-  names="$(printf '%s\n' "${json}" | sed -n 's/^[[:space:]]*"name":[[:space:]]*"\([^"]*\)".*/\1/p')"
+  [[ -n "${json}" ]] || return 1
+  names="$(hypr_monitor_names "${json}")"
   if [[ -z "${names}" ]]; then
-    if runuser -u "${user}" -- env \
+    if run_as_user_quiet "${user}" \
       XDG_RUNTIME_DIR="${runtime}" \
       HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
       hyprctl output create headless CRD-HEADLESS >/dev/null 2>&1; then
+      set_headless_scale "${user}" "${runtime}" "${sig}" "CRD-HEADLESS"
       headless_active=1
       log "monitör yok, sanal çıktı oluşturuldu (CRD-HEADLESS, ${user})"
       sleep 0.3
     fi
   elif printf '%s\n' "${names}" | grep -qx 'CRD-HEADLESS' && \
-       printf '%s\n' "${names}" | grep -qv '^CRD-HEADLESS$'; then
-    if runuser -u "${user}" -- env \
+       printf '%s\n' "${names}" | grep -qvE '^(CRD-HEADLESS|FALLBACK|HEADLESS-)'; then
+    if run_as_user_quiet "${user}" \
       XDG_RUNTIME_DIR="${runtime}" \
       HYPRLAND_INSTANCE_SIGNATURE="${sig}" \
       hyprctl output remove CRD-HEADLESS >/dev/null 2>&1; then
       headless_active=0
       log "fiziksel monitör geldi, sanal çıktı kaldırıldı (CRD-HEADLESS, ${user})"
     fi
-  elif ! printf '%s\n' "${names}" | grep -qx 'CRD-HEADLESS'; then
+  elif printf '%s\n' "${names}" | grep -qx 'CRD-HEADLESS'; then
+    headless_active=1
+    scale="$(hypr_monitor_scale "${json}" "CRD-HEADLESS")"
+    if [[ -n "${scale}" && ! "${scale}" =~ ^1(\.0+)?$ ]]; then
+      set_headless_scale "${user}" "${runtime}" "${sig}" "CRD-HEADLESS"
+      sleep 0.2
+    fi
+  elif ! printf '%s\n' "${names}" | grep -qvE '^(FALLBACK|HEADLESS-)'; then
+    headless_active=1
+    if printf '%s\n' "${names}" | grep -qx 'FALLBACK'; then
+      scale="$(hypr_monitor_scale "${json}" "FALLBACK")"
+      if [[ -n "${scale}" && ! "${scale}" =~ ^1(\.0+)?$ ]]; then
+        set_headless_scale "${user}" "${runtime}" "${sig}" "FALLBACK"
+        sleep 0.2
+      fi
+    fi
+  else
     headless_active=0
   fi
+  return 0
 }
 
 start_stack() {
   local user="$1" uid="$2" runtime="$3" dbus="$4" wl="$5" sid="$6"
   local json pulse="" pw_dir="" abs_wl="" proxy_dbus="" display=""
 
-  ensure_hypr_output "${user}" "${runtime}"
+  ensure_hypr_output "${user}" "${runtime}" || true
 
   json="$(host_json)" || {
     log "host json yok"
@@ -454,18 +551,23 @@ log "koltuk izleyici başladı"
 stop_foreign_host
 
 seat_user="" seat_uid="" seat_runtime="" seat_wl="" seat_sid="" seat_dbus=""
+output_recheck_until=0
+last_output_check=0
+prev_drm_state=""
 
 while true; do
   if read_seat; then
-    if [[ "${headless_active}" == "1" ]]; then
-      ensure_hypr_output "${seat_user}" "${seat_runtime}"
-    fi
     key="${seat_uid}:${seat_wl}:${seat_sid}"
     host_up=0
     if [[ -n "${host_pid}" ]] && kill -0 "${host_pid}" 2>/dev/null; then
       host_up=1
     fi
     if [[ "${key}" != "${current_key}" && "${host_up}" == "1" ]]; then
+      headless_active=0
+      ensure_hypr_output "${seat_user}" "${seat_runtime}" || true
+      now="$(date +%s)"
+      output_recheck_until=$(( now + 20 ))
+      last_output_check="${now}"
       abs="$(compositor_socket "${seat_runtime}" "${seat_wl}" || true)"
       if [[ -n "${abs}" ]]; then
         publish_ekran "${abs}"
@@ -476,6 +578,19 @@ while true; do
             "${SES}" --start >>"${LOG}" 2>&1 || true
         fi
       fi
+    elif [[ "${host_up}" == "1" ]]; then
+      drm_now=0
+      has_drm_connected && drm_now=1
+      now="$(date +%s)"
+      if (( now <= output_recheck_until )) ||
+         [[ "${drm_now}" != "${prev_drm_state}" ]] ||
+         [[ "${drm_now}" == "0" && "${headless_active}" == "0" ]] ||
+         [[ "${drm_now}" == "1" && "${headless_active}" == "1" ]] ||
+         (( now - last_output_check >= 15 )); then
+        ensure_hypr_output "${seat_user}" "${seat_runtime}" || true
+        last_output_check="${now}"
+      fi
+      prev_drm_state="${drm_now}"
     elif [[ "${host_up}" == "0" ]]; then
       # Aynı koltukta host düşünce iki saniyede bir yeniden doğmasın.
       if [[ "${key}" == "${current_key}" && "${host_born}" != "0" ]]; then
@@ -490,6 +605,8 @@ while true; do
       if start_stack "${seat_user}" "${seat_uid}" "${seat_runtime}" "${seat_dbus}" "${seat_wl}" "${seat_sid}"; then
         current_key="${key}"
         host_born="$(date +%s)"
+        output_recheck_until=$(( host_born + 20 ))
+        last_output_check="${host_born}"
       else
         current_key=""
         stop_stack

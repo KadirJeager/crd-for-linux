@@ -118,6 +118,7 @@ struct capture_stream {
 	char output_name[128];
 	char output_desc[256];
 	int32_t logical_x, logical_y, logical_w, logical_h;
+	int32_t cap_w, cap_h;
 
 	struct ext_image_capture_source_v1 *source;
 	struct ext_image_copy_capture_cursor_session_v1 *cursor_session;
@@ -220,7 +221,19 @@ static struct {
 	pthread_mutex_t mu;
 	pthread_cond_t cv;
 	int sync_ready;
+	char connected_wl[108];
+	unsigned int tick_count;
 } g;
+
+static int32_t stream_cap_w(const struct capture_stream *s)
+{
+	return s->cap_w > 0 ? s->cap_w : s->info.width;
+}
+
+static int32_t stream_cap_h(const struct capture_stream *s)
+{
+	return s->cap_h > 0 ? s->cap_h : s->info.height;
+}
 
 static void log_err(const char *msg)
 {
@@ -585,16 +598,16 @@ static void publish_screen(struct plane *p)
 
 	if (!s || !s->active)
 		return;
-	if (p->width != (uint32_t)s->info.width || p->height != (uint32_t)s->info.height)
+	if (p->width != (uint32_t)s->cap_w || p->height != (uint32_t)s->cap_h)
 		return;
 	if (p->format == WL_SHM_FORMAT_XBGR2101010 ||
 	    p->format == WL_SHM_FORMAT_ABGR2101010)
-		convert_10(p->map, p->stride, s->back, s->info.width * 4,
-			   s->info.width, s->info.height, 1);
+		convert_10(p->map, p->stride, s->back, s->cap_w * 4,
+			   s->cap_w, s->cap_h, 1);
 	else if (p->format == WL_SHM_FORMAT_XRGB8888 ||
 		 p->format == WL_SHM_FORMAT_ARGB8888)
-		copy_bgrx(p->map, p->stride, s->back, s->info.width * 4,
-			  s->info.width, s->info.height);
+		copy_bgrx(p->map, p->stride, s->back, s->cap_w * 4,
+			  s->cap_w, s->cap_h);
 	else
 		return;
 	p->buffer_valid = 1;
@@ -722,6 +735,9 @@ static void on_session_done(void *data, struct ext_image_copy_capture_session_v1
 	(void)session;
 	p->batch_open = 0;
 	p->have_constraints = 1;
+	if (!p->is_cursor && p->owner && p->owner->cap_w > 0 &&
+	    (p->width != (uint32_t)p->owner->cap_w || p->height != (uint32_t)p->owner->cap_h))
+		p->stopped = 1;
 	if (p->busy)
 		return;
 	if (plane_build(p) < 0)
@@ -734,8 +750,12 @@ static void on_session_stopped(void *data, struct ext_image_copy_capture_session
 	struct plane *p = data;
 	(void)session;
 	p->stopped = 1;
-	if (!p->is_cursor)
-		set_fatal("yakalama oturumu durdu");
+	if (!p->is_cursor) {
+		if (!g.running)
+			set_fatal("yakalama oturumu durdu");
+		else
+			log_err("yakalama oturumu durdu");
+	}
 }
 
 static const struct ext_image_copy_capture_session_v1_listener session_listener = {
@@ -832,8 +852,13 @@ static void on_frame_failed(void *data, struct ext_image_copy_capture_frame_v1 *
 	finish_frame(p, frame);
 	if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED ||
 	    reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
-		if (!p->is_cursor)
-			set_fatal("kare kopyası başarısız");
+		if (!p->is_cursor) {
+			p->stopped = 1;
+			if (!g.running)
+				set_fatal("kare kopyası başarısız");
+			else
+				log_err("kare kopyası başarısız, yeniden bağlanılacak");
+		}
 	}
 }
 
@@ -1216,6 +1241,7 @@ static void release_wayland_client(void)
 	if (g.display)
 		wl_display_disconnect(g.display);
 	g.display = NULL;
+	g.connected_wl[0] = '\0';
 	g.registry = NULL;
 	g.shm = NULL;
 	g.seat = NULL;
@@ -1392,6 +1418,18 @@ static void *wayland_thread(void *arg)
 			ssize_t n = read(g.timerfd, &expirations, sizeof expirations);
 			(void)n;
 			on_tick();
+			if ((++g.tick_count % 15u) == 0u) {
+				char path[108];
+
+				if (read_ekran_path(path, sizeof path) == 0 &&
+				    g.connected_wl[0] != '\0' &&
+				    strcmp(path, g.connected_wl) != 0) {
+					log_err("ekran yolu değişti, yeniden bağlanılıyor");
+					if (reconnect_wayland() != 0)
+						return NULL;
+					continue;
+				}
+			}
 		}
 	}
 	return NULL;
@@ -1441,8 +1479,8 @@ static void fill_cursor_meta(struct capture_stream *s, struct spa_buffer *buf,
 	stride = s->cursor.stride;
 	spa = s->cursor.spa;
 	serial = s->cursor.serial;
-	src_w = s->info.width;
-	src_h = s->info.height;
+	src_w = stream_cap_w(s);
+	src_h = stream_cap_h(s);
 	c = meta->data;
 	memset(c, 0, sizeof *c);
 	if (!inside) {
@@ -1804,8 +1842,8 @@ static void on_pw_process(void *data)
 		return;
 	}
 	d = &b->buffer->datas[0];
-	dst_w = s->out_w ? (int)s->out_w : s->info.width;
-	dst_h = s->out_h ? (int)s->out_h : s->info.height;
+	dst_w = s->out_w ? (int)s->out_w : stream_cap_w(s);
+	dst_h = s->out_h ? (int)s->out_h : stream_cap_h(s);
 	if (dst_w < 1 || dst_h < 1) {
 		pw_stream_return_buffer(s->stream, b);
 		return;
@@ -1825,7 +1863,7 @@ static void on_pw_process(void *data)
 	}
 
 	pthread_mutex_lock(&g.mu);
-	if (!s->have_frame || s->info.width < 1 || s->info.height < 1 || !s->front) {
+	if (!s->have_frame || s->cap_w < 1 || s->cap_h < 1 || !s->front) {
 		pthread_mutex_unlock(&g.mu);
 		pw_stream_return_buffer(s->stream, b);
 		return;
@@ -1837,8 +1875,8 @@ static void on_pw_process(void *data)
 		pw_stream_return_buffer(s->stream, b);
 		return;
 	}
-	src_w = s->info.width;
-	src_h = s->info.height;
+	src_w = s->cap_w;
+	src_h = s->cap_h;
 	gen = s->frame_gen;
 	force_full = s->force_full_damage;
 	if (force_full || !buf_cache_hit(s, b->buffer, gen, dst_w, dst_h, fmt)) {
@@ -1955,8 +1993,8 @@ static const struct pw_stream_events stream_events = {
 
 static struct spa_pod *build_format(struct spa_pod_builder *b, const struct capture_stream *s)
 {
-	struct spa_rectangle def = SPA_RECTANGLE((uint32_t)s->info.width,
-						 (uint32_t)s->info.height);
+	struct spa_rectangle def = SPA_RECTANGLE((uint32_t)stream_cap_w(s),
+						 (uint32_t)stream_cap_h(s));
 	/* Hostun ilk teklifi 1x1. Aralık 1'den başlarsa PipeWire o varsayılanı
 	   seçer ve telefon simsiyah bir piksel alır. 1x1 aralık dışında kalsın;
 	   kesişim bu monitörün boyuna düşer. Gerçek telefon boyutu yine sığar. */
@@ -2077,8 +2115,8 @@ static int probe_link(uint32_t target, const struct capture_stream *s)
 	pw_stream_add_listener(g.probe, &g.probe_hook, &probe_events, NULL);
 	spa_pod_builder_init(&b, mem, sizeof mem);
 	params[0] = build_format(&b, s);
-	stride = s->info.width * 4;
-	bytes = stride * s->info.height;
+	stride = stream_cap_w(s) * 4;
+	bytes = stride * stream_cap_h(s);
 	params[1] = spa_pod_builder_add_object(&b,
 		SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
 		SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
@@ -2314,6 +2352,8 @@ static int connect_pipewire_stream_locked(struct capture_stream *s)
 	const struct spa_pod *params[8];
 	int n = 0;
 	int meta_size;
+	int32_t cap_w = stream_cap_w(s);
+	int32_t cap_h = stream_cap_h(s);
 
 	/* Video/Source varsayılan kamera adayıdır. Açılışta kamera geç
 	   gelirse bu düğüm varsayılan olur, konak "varsayılanı izle" diye
@@ -2333,7 +2373,7 @@ static int connect_pipewire_stream_locked(struct capture_stream *s)
 	if (!props)
 		return -1;
 	pw_properties_set(props, "crd.capture.source-format", s->source_format);
-	pw_properties_setf(props, PW_KEY_VIDEO_SIZE, "%dx%d", s->info.width, s->info.height);
+	pw_properties_setf(props, PW_KEY_VIDEO_SIZE, "%dx%d", cap_w, cap_h);
 	pw_properties_setf(props, PW_KEY_VIDEO_RATE, "%d/1", CRD_CAPTURE_MAX_FPS);
 	s->stream = pw_stream_new(g.pw_core, s->output_name, props);
 	if (!s->stream)
@@ -2341,8 +2381,8 @@ static int connect_pipewire_stream_locked(struct capture_stream *s)
 	memset(&s->stream_hook, 0, sizeof s->stream_hook);
 	pw_stream_add_listener(s->stream, &s->stream_hook, &stream_events, s);
 	s->out_format = SPA_VIDEO_FORMAT_BGRx;
-	s->buf_w = (uint32_t)s->info.width;
-	s->buf_h = (uint32_t)s->info.height;
+	s->buf_w = (uint32_t)cap_w;
+	s->buf_h = (uint32_t)cap_h;
 
 	spa_pod_builder_init(&builder, podmem, sizeof podmem);
 	params[n++] = build_format(&builder, s);
@@ -2361,8 +2401,8 @@ static int connect_pipewire_stream_locked(struct capture_stream *s)
 		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage),
 		SPA_PARAM_META_size, SPA_POD_Int((int)((MAX_DAMAGE_RECTS + 1) * sizeof(struct spa_meta_region))));
 	{
-		int32_t stride = s->info.width * 4;
-		int32_t bytes = stride * s->info.height;
+		int32_t stride = cap_w * 4;
+		int32_t bytes = stride * cap_h;
 		int32_t max_bytes = CRD_CAPTURE_MAX_W * CRD_CAPTURE_MAX_H * 4;
 		params[n++] = spa_pod_builder_add_object(&builder,
 			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
@@ -2376,8 +2416,8 @@ static int connect_pipewire_stream_locked(struct capture_stream *s)
 			      PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_MAP_BUFFERS,
 			      params, (uint32_t)n) < 0)
 		return -1;
-	s->linked_w = s->info.width;
-	s->linked_h = s->info.height;
+	s->linked_w = cap_w;
+	s->linked_h = cap_h;
 	return 0;
 }
 
@@ -2459,14 +2499,15 @@ static void arm_timer(void)
 }
 
 static int install_frames(struct capture_stream *s, int32_t x, int32_t y,
-			  int32_t w, int32_t h, const char *mapping)
+			  int32_t logical_w, int32_t logical_h,
+			  int32_t cap_w, int32_t cap_h, const char *mapping)
 {
 	size_t bytes;
 	uint8_t *front, *back, *old_front, *old_back;
 
-	if (w < 1 || h < 1)
+	if (logical_w < 1 || logical_h < 1 || cap_w < 1 || cap_h < 1)
 		return -1;
-	bytes = (size_t)w * (size_t)h * 4u;
+	bytes = (size_t)cap_w * (size_t)cap_h * 4u;
 	front = malloc(bytes);
 	back = malloc(bytes);
 	if (!front || !back) {
@@ -2486,10 +2527,12 @@ static int install_frames(struct capture_stream *s, int32_t x, int32_t y,
 	s->force_full_damage = 1;
 	s->pending_ndmg = 0;
 	clear_buf_cache(s);
+	s->cap_w = cap_w;
+	s->cap_h = cap_h;
 	s->info.x = x;
 	s->info.y = y;
-	s->info.width = w;
-	s->info.height = h;
+	s->info.width = logical_w;
+	s->info.height = logical_h;
 	snprintf(s->info.mapping_id, sizeof s->info.mapping_id, "%s",
 		 mapping ? mapping : "");
 	pthread_mutex_unlock(&g.mu);
@@ -2525,8 +2568,8 @@ static int retarget_stream_size(struct capture_stream *s)
 	if (!s || !s->stream || !g.pw_loop)
 		return 0;
 	pthread_mutex_lock(&g.mu);
-	w = s->info.width;
-	h = s->info.height;
+	w = stream_cap_w(s);
+	h = stream_cap_h(s);
 	pthread_mutex_unlock(&g.mu);
 	if (w < 1 || h < 1)
 		return -1;
@@ -2597,6 +2640,10 @@ static int setup_wayland(void)
 	if (!g.display) {
 		log_err("wayland görüntüsüne bağlanılamadı");
 		return -1;
+	}
+	{
+		const char *wl = getenv("WAYLAND_DISPLAY");
+		snprintf(g.connected_wl, sizeof g.connected_wl, "%s", wl ? wl : "");
 	}
 	g.registry = wl_display_get_registry(g.display);
 	wl_registry_add_listener(g.registry, &registry_listener, NULL);
@@ -2686,6 +2733,8 @@ static int setup_wayland(void)
 		size_changed = new_w != prev_w || new_h != prev_h;
 
 		if (g.kwin) {
+			s->cap_w = new_w;
+			s->cap_h = new_h;
 			publish_output_info(s, s->chosen->x, s->chosen->y,
 					    new_w, new_h, s->chosen->name);
 			g.nstreams++;
@@ -2730,8 +2779,8 @@ static int setup_wayland(void)
 
 	for (int k = 0; k < g.nstreams; k++) {
 		struct capture_stream *s = g.streams[k];
-		int32_t prev_w, prev_h, new_w, new_h;
-		int size_changed;
+		int32_t prev_cap_w, prev_cap_h, new_w, new_h, cap_w, cap_h;
+		int cap_changed;
 
 		if (!s->screen.have_constraints || !s->screen.buffer) {
 			log_err("ekran kısıtları gelmedi");
@@ -2739,13 +2788,17 @@ static int setup_wayland(void)
 		}
 		new_w = s->logical_w;
 		new_h = s->logical_h;
-		if (s->screen.width != (uint32_t)new_w || s->screen.height != (uint32_t)new_h) {
-			fprintf(stderr,
-				"crd-capture: [%s] yakalama %ux%u, xdg mantıksal %dx%d, wl_output modu %dx%d\n",
-				s->output_name, s->screen.width, s->screen.height,
-				s->logical_w, s->logical_h, s->chosen->width, s->chosen->height);
-			log_err("yakalama boyutu xdg mantıksal boyut ile uyuşmuyor");
+		cap_w = (int32_t)s->screen.width;
+		cap_h = (int32_t)s->screen.height;
+		if (cap_w < 1 || cap_h < 1 || new_w < 1 || new_h < 1) {
+			log_err("geçersiz ekran boyutu");
 			return -1;
+		}
+		if (cap_w != new_w || cap_h != new_h) {
+			fprintf(stderr,
+				"crd-capture: [%s] ölçekli çıktı: yakalama %dx%d, xdg mantıksal %dx%d, wl_output modu %dx%d\n",
+				s->output_name, cap_w, cap_h,
+				s->logical_w, s->logical_h, s->chosen->width, s->chosen->height);
 		}
 		if (s->spa_format != SPA_VIDEO_FORMAT_RGBx &&
 		    s->spa_format != SPA_VIDEO_FORMAT_BGRx) {
@@ -2753,20 +2806,20 @@ static int setup_wayland(void)
 			return -1;
 		}
 		pthread_mutex_lock(&g.mu);
-		prev_w = s->info.width;
-		prev_h = s->info.height;
+		prev_cap_w = s->cap_w;
+		prev_cap_h = s->cap_h;
 		pthread_mutex_unlock(&g.mu);
-		size_changed = new_w != prev_w || new_h != prev_h;
+		cap_changed = cap_w != prev_cap_w || cap_h != prev_cap_h;
 
-		if (!s->front || !s->back || size_changed) {
+		if (!s->front || !s->back || cap_changed) {
 			if (install_frames(s, s->logical_x, s->logical_y, new_w, new_h,
-					   s->output_name) < 0)
+					   cap_w, cap_h, s->output_name) < 0)
 				return -1;
 		} else {
 			publish_output_info(s, s->logical_x, s->logical_y, new_w, new_h,
 					    s->output_name);
 		}
-		if (s->stream && (new_w != s->linked_w || new_h != s->linked_h)) {
+		if (s->stream && (cap_w != s->linked_w || cap_h != s->linked_h)) {
 			if (retarget_stream_size(s) < 0)
 				return -1;
 		}
