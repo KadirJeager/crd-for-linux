@@ -371,6 +371,7 @@ ensure_hypr_output() {
     scale="$(hypr_monitor_scale "${json}" "CRD-HEADLESS")"
     if [[ -n "${scale}" && ! "${scale}" =~ ^1(\.0+)?$ ]]; then
       set_headless_scale "${user}" "${runtime}" "${sig}" "CRD-HEADLESS"
+      log "sanal çıktı ölçeği 1 yapıldı (CRD-HEADLESS, önceki=${scale}, ${user})"
       sleep 0.2
     fi
   elif ! printf '%s\n' "${names}" | grep -qvE '^(FALLBACK|HEADLESS-)'; then
@@ -379,6 +380,7 @@ ensure_hypr_output() {
       scale="$(hypr_monitor_scale "${json}" "FALLBACK")"
       if [[ -n "${scale}" && ! "${scale}" =~ ^1(\.0+)?$ ]]; then
         set_headless_scale "${user}" "${runtime}" "${sig}" "FALLBACK"
+        log "sanal çıktı ölçeği 1 yapıldı (FALLBACK, önceki=${scale}, ${user})"
         sleep 0.2
       fi
     fi

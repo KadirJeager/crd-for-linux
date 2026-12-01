@@ -271,6 +271,149 @@ PY
   done
 }
 
+hypr_headless_kural_kur() {
+  local cfg="${XDG_CONFIG_HOME:-${HOME}/.config}/hypr"
+  local kural_lua="${cfg}/crd_headless.lua"
+  local kural_conf="${cfg}/crd_headless.conf"
+  local ana_lua="${cfg}/hyprland.lua"
+  local ana_conf="${cfg}/hyprland.conf"
+
+  [[ -d "${cfg}" ]] || return 0
+
+  if [[ -f "${ana_lua}" ]]; then
+    if ((DENEME)); then
+      printf '  [%s] write %q\n' "$(m deneme dry-run)" "${kural_lua}"
+      if ! grep -qF 'crd_headless' "${ana_lua}"; then
+        printf '  [%s] append require("crd_headless") -> %q\n' "$(m deneme dry-run)" "${ana_lua}"
+      fi
+    else
+      cat >"${kural_lua}.tmp" <<'EOF'
+-- CRD for Linux tarafından üretildi (kur.sh); başsız sanal çıktılar auto scale ile 2x büyümesin.
+hl.monitor({ output = "CRD-HEADLESS", mode = "1920x1080@60", position = "auto", scale = 1 })
+hl.monitor({ output = "FALLBACK", mode = "1920x1080@60", position = "auto", scale = 1 })
+EOF
+      mv -f "${kural_lua}.tmp" "${kural_lua}"
+      if ! grep -qF 'crd_headless' "${ana_lua}"; then
+        python3 - "${ana_lua}" <<'PY'
+import os, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    content = f.read()
+if "crd_headless" not in content:
+    prefix = "" if (not content or content.endswith("\n")) else "\n"
+    content += prefix + '\n-- CRD for Linux: başsız sanal çıktıların ölçeği reload sonrası 1 kalır.\npcall(require, "crd_headless")\n'
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
+PY
+      fi
+    fi
+    bilgi "$(m "Hyprland başsız çıktı ölçek kuralı güncellendi" "Hyprland headless output scale rule updated")"
+  elif [[ -f "${ana_conf}" ]]; then
+    if ((DENEME)); then
+      printf '  [%s] write %q\n' "$(m deneme dry-run)" "${kural_conf}"
+      if ! grep -qF 'crd_headless.conf' "${ana_conf}"; then
+        printf '  [%s] append source = ~/.config/hypr/crd_headless.conf -> %q\n' "$(m deneme dry-run)" "${ana_conf}"
+      fi
+    else
+      cat >"${kural_conf}.tmp" <<'EOF'
+# CRD for Linux tarafından üretildi (kur.sh); başsız sanal çıktılar auto scale ile 2x büyümesin.
+monitor = CRD-HEADLESS, 1920x1080@60, auto, 1
+monitor = FALLBACK, 1920x1080@60, auto, 1
+EOF
+      mv -f "${kural_conf}.tmp" "${kural_conf}"
+      if ! grep -qF 'crd_headless.conf' "${ana_conf}"; then
+        python3 - "${ana_conf}" <<'PY'
+import os, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    content = f.read()
+if "crd_headless.conf" not in content:
+    prefix = "" if (not content or content.endswith("\n")) else "\n"
+    content += prefix + "\n# CRD for Linux: başsız sanal çıktıların ölçeği reload sonrası 1 kalır.\nsource = ~/.config/hypr/crd_headless.conf\n"
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.replace(tmp, path)
+PY
+      fi
+    fi
+    bilgi "$(m "Hyprland başsız çıktı ölçek kuralı güncellendi" "Hyprland headless output scale rule updated")"
+  fi
+}
+
+hypr_headless_kural_kaldir() {
+  local cfg="${XDG_CONFIG_HOME:-${HOME}/.config}/hypr"
+  local kural_lua="${cfg}/crd_headless.lua"
+  local kural_conf="${cfg}/crd_headless.conf"
+  local ana_lua="${cfg}/hyprland.lua"
+  local ana_conf="${cfg}/hyprland.conf"
+
+  [[ -d "${cfg}" ]] || return 0
+
+  if [[ -e "${kural_lua}" ]]; then
+    yap rm -f "${kural_lua}"
+  fi
+  if [[ -e "${kural_conf}" ]]; then
+    yap rm -f "${kural_conf}"
+  fi
+  if [[ -f "${ana_lua}" ]] && grep -qF 'crd_headless' "${ana_lua}"; then
+    if ((DENEME)); then
+      printf '  [%s] remove crd_headless lines from %q\n' "$(m deneme dry-run)" "${ana_lua}"
+    else
+      python3 - "${ana_lua}" <<'PY'
+import os, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+drop = {
+    "-- CRD for Linux: başsız sanal çıktıların ölçeği reload sonrası 1 kalır.",
+    'pcall(require, "crd_headless")',
+}
+filtered = []
+for ln in lines:
+    if ln.rstrip("\r\n") in drop:
+        if filtered and filtered[-1].strip() == "":
+            filtered.pop()
+        continue
+    filtered.append(ln)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.writelines(filtered)
+os.replace(tmp, path)
+PY
+    fi
+  fi
+  if [[ -f "${ana_conf}" ]] && grep -qF 'crd_headless.conf' "${ana_conf}"; then
+    if ((DENEME)); then
+      printf '  [%s] remove crd_headless.conf lines from %q\n' "$(m deneme dry-run)" "${ana_conf}"
+    else
+      python3 - "${ana_conf}" <<'PY'
+import os, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    lines = f.readlines()
+drop = {
+    "# CRD for Linux: başsız sanal çıktıların ölçeği reload sonrası 1 kalır.",
+    "source = ~/.config/hypr/crd_headless.conf",
+}
+filtered = []
+for ln in lines:
+    if ln.rstrip("\r\n") in drop:
+        if filtered and filtered[-1].strip() == "":
+            filtered.pop()
+        continue
+    filtered.append(ln)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.writelines(filtered)
+os.replace(tmp, path)
+PY
+    fi
+  fi
+}
+
 birim_uret() {
   local sablon="$1"
   sed -e "s|@ROOT@|${ROOT}|g" -e "s|@USER@|$(id -un)|g" -e "s|@UID@|$(id -u)|g" "${sablon}"
@@ -398,6 +541,9 @@ kur() {
     denetle || hata "$(m "derleme sonrası denetim geçmedi" "check after build failed")"
   fi
   yerel_mesaj_kur
+  if [[ "${o}" == hyprland ]]; then
+    hypr_headless_kural_kur
+  fi
   if [[ "${o}" == gnome ]]; then
     birim_kur_gnome
   else
@@ -419,6 +565,7 @@ kaldir() {
     yap systemctl --user daemon-reload
   fi
   yerel_mesaj_kaldir
+  hypr_headless_kural_kaldir
   yap rm -rf "${CACHE}" "${UNPACKED}"
   yap make -C "${ROOT}" clean
   bilgi "$(m "host kaydı (~/.config/chrome-remote-desktop) silinmedi; istemiyorsanız kendiniz silin" "host registration (~/.config/chrome-remote-desktop) was kept; delete it yourself if you want")"
