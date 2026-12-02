@@ -11,6 +11,10 @@ struct eis_event;
  * sürekli delta ise 15 (InputManager: 15 smooth unit / 120-unit detent). */
 #define GIRIS_SCROLL_STEP_V120 120
 #define GIRIS_SCROLL_STEP_UNITS 15.0
+/* CRD 157 EiSenderSession::InjectScrollDelta Mutter'ın 12x hatası için
+ * delta değerini 12.0'a bölerek gönderir; Hyprland için telafi çarpanı. */
+#define GIRIS_SCROLL_DELTA_COMP 12.0
+#define GIRIS_SCROLL_MAX_CLICKS 16
 
 enum giris_rec_kind {
 	GIRIS_REC_MOTION_ABSOLUTE = 1,

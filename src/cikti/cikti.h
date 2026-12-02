@@ -38,6 +38,7 @@ int crd_cikti_bul(struct crd_cikti *out);
  * CRD_OUTPUT doluysa yalnız o çıktıyı yazar. Birincil (0,0) çıktı varsa ilk
  * sıraya konur. Başarıda bulunan sayı (>= 1), hatada -1. */
 int crd_cikti_listele(struct crd_cikti *out, int cap);
+int crd_cikti_listele_at(const char *wl_display, struct crd_cikti *out, int cap);
 
 /* PipeWire düğüm adı: "crd-capture-" ve çıktı adının küçük harfi.
  * HDMI-A-1 -> crd-capture-hdmi-a-1. Harf, rakam ve tire dışındakiler tire olur. */

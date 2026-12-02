@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -138,6 +139,15 @@ static int clip_offer_add_mime(struct clip_offer *offer, const char *mime)
 	return 0;
 }
 
+static bool is_text_mime(const char *mime)
+{
+	if (!mime)
+		return false;
+	return strcmp(mime, "text/plain") == 0 ||
+	       strcmp(mime, "text/plain;charset=utf-8") == 0 ||
+	       strcmp(mime, "UTF8_STRING") == 0;
+}
+
 static bool clip_offer_has_mime(const struct clip_offer *offer, const char *mime)
 {
 	size_t i;
@@ -149,38 +159,6 @@ static bool clip_offer_has_mime(const struct clip_offer *offer, const char *mime
 			return true;
 	}
 	return false;
-}
-
-static int clip_dispatch_timeout(int timeout_ms)
-{
-	struct pollfd pfd;
-	int ret;
-
-	while (wl_display_prepare_read(g_clip.display) != 0) {
-		if (wl_display_dispatch_pending(g_clip.display) < 0)
-			return -1;
-	}
-
-	pfd.fd = wl_display_get_fd(g_clip.display);
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-
-	if (wl_display_flush(g_clip.display) < 0) {
-		wl_display_cancel_read(g_clip.display);
-		return -1;
-	}
-
-	ret = poll(&pfd, 1, timeout_ms);
-	if (ret <= 0) {
-		wl_display_cancel_read(g_clip.display);
-		return ret == 0 ? 1 : -1;
-	}
-
-	if (wl_display_read_events(g_clip.display) < 0)
-		return -1;
-	if (wl_display_dispatch_pending(g_clip.display) < 0)
-		return -1;
-	return 0;
 }
 
 static void ext_offer_handle_offer(void *data, struct ext_data_control_offer_v1 *offer, const char *mime)
@@ -367,7 +345,9 @@ static void ext_source_handle_send(void *data, struct ext_data_control_source_v1
 	size_t off = 0;
 
 	(void)source;
-	if (!src || !src->mime || strcmp(src->mime, mime_type) != 0)
+	if (!src || !src->mime ||
+	    (strcmp(src->mime, mime_type) != 0 &&
+	     !(is_text_mime(src->mime) && is_text_mime(mime_type))))
 		goto close_fd;
 
 	while (off < src->payload_len) {
@@ -406,7 +386,9 @@ static void wlr_source_handle_send(void *data, struct zwlr_data_control_source_v
 	size_t off = 0;
 
 	(void)source;
-	if (!src || !src->mime || strcmp(src->mime, mime_type) != 0)
+	if (!src || !src->mime ||
+	    (strcmp(src->mime, mime_type) != 0 &&
+	     !(is_text_mime(src->mime) && is_text_mime(mime_type))))
 		goto close_fd;
 
 	while (off < src->payload_len) {
@@ -448,8 +430,11 @@ static void registry_handle_global(void *data, struct wl_registry *registry, uin
 		st->seat = wl_registry_bind(registry, name, &wl_seat_interface, 1);
 	else if (strcmp(interface, ext_data_control_manager_v1_interface.name) == 0 && !st->ext_manager)
 		st->ext_manager = wl_registry_bind(registry, name, &ext_data_control_manager_v1_interface, 1);
-	else if (strcmp(interface, zwlr_data_control_manager_v1_interface.name) == 0 && !st->wlr_manager)
-		st->wlr_manager = wl_registry_bind(registry, name, &zwlr_data_control_manager_v1_interface, 2);
+	else if (strcmp(interface, zwlr_data_control_manager_v1_interface.name) == 0 && !st->wlr_manager) {
+		uint32_t bound = version < 2 ? version : 2;
+		if (bound >= 1)
+			st->wlr_manager = wl_registry_bind(registry, name, &zwlr_data_control_manager_v1_interface, bound);
+	}
 }
 
 static void registry_handle_global_remove(void *data, struct wl_registry *registry, uint32_t name)
@@ -508,19 +493,42 @@ static int read_ekran_path(char *path, size_t cap)
 
 static void clipboard_drop(void)
 {
+	uint64_t serial = g_clip.selection_serial;
+
+	clip_offer_destroy(g_clip.selection);
+	g_clip.selection = NULL;
+	clip_offer_destroy(g_clip.pending_offer);
+	g_clip.pending_offer = NULL;
+	clip_live_source_drop();
+	if (g_clip.ext_device)
+		ext_data_control_device_v1_destroy(g_clip.ext_device);
+	if (g_clip.wlr_device)
+		zwlr_data_control_device_v1_destroy(g_clip.wlr_device);
+	if (g_clip.ext_manager)
+		ext_data_control_manager_v1_destroy(g_clip.ext_manager);
+	if (g_clip.wlr_manager)
+		zwlr_data_control_manager_v1_destroy(g_clip.wlr_manager);
+	if (g_clip.seat)
+		wl_seat_destroy(g_clip.seat);
+	if (g_clip.registry)
+		wl_registry_destroy(g_clip.registry);
 	if (g_clip.display)
 		wl_display_disconnect(g_clip.display);
 	memset(&g_clip, 0, sizeof g_clip);
+	g_clip.selection_serial = serial;
 	clip_bound[0] = '\0';
 }
 
-int clipboard_init(void)
+static int clipboard_init_display(const char *wl_display)
 {
+	uint64_t serial = g_clip.selection_serial;
+
 	if (g_clip.initialized)
 		return 0;
 
 	memset(&g_clip, 0, sizeof(g_clip));
-	g_clip.display = wl_display_connect(NULL);
+	g_clip.selection_serial = serial;
+	g_clip.display = wl_display_connect(wl_display);
 	if (!g_clip.display)
 		return -1;
 
@@ -528,6 +536,7 @@ int clipboard_init(void)
 	if (!g_clip.registry) {
 		wl_display_disconnect(g_clip.display);
 		memset(&g_clip, 0, sizeof(g_clip));
+		g_clip.selection_serial = serial;
 		return -1;
 	}
 	wl_registry_add_listener(g_clip.registry, &registry_listener, &g_clip);
@@ -551,7 +560,7 @@ int clipboard_init(void)
 
 	g_clip.initialized = true;
 	if (clip_bound[0] == '\0') {
-		const char *name = getenv("WAYLAND_DISPLAY");
+		const char *name = wl_display && wl_display[0] ? wl_display : getenv("WAYLAND_DISPLAY");
 
 		if (name)
 			snprintf(clip_bound, sizeof clip_bound, "%s", name);
@@ -559,22 +568,13 @@ int clipboard_init(void)
 	return 0;
 
 fail:
-	if (g_clip.ext_device)
-		ext_data_control_device_v1_destroy(g_clip.ext_device);
-	if (g_clip.wlr_device)
-		zwlr_data_control_device_v1_destroy(g_clip.wlr_device);
-	if (g_clip.ext_manager)
-		ext_data_control_manager_v1_destroy(g_clip.ext_manager);
-	if (g_clip.wlr_manager)
-		zwlr_data_control_manager_v1_destroy(g_clip.wlr_manager);
-	if (g_clip.seat)
-		wl_seat_destroy(g_clip.seat);
-	if (g_clip.registry)
-		wl_registry_destroy(g_clip.registry);
-	if (g_clip.display)
-		wl_display_disconnect(g_clip.display);
-	memset(&g_clip, 0, sizeof(g_clip));
+	clipboard_drop();
 	return -1;
+}
+
+int clipboard_init(void)
+{
+	return clipboard_init_display(NULL);
 }
 
 const char *clipboard_protocol_name(void)
@@ -680,7 +680,13 @@ int clipboard_set(const char *mime, const void *data, size_t n)
 		if (!src->source.ext)
 			goto fail_src;
 		ext_data_control_source_v1_add_listener(src->source.ext, &ext_source_listener, src);
-		ext_data_control_source_v1_offer(src->source.ext, mime);
+		if (is_text_mime(mime)) {
+			ext_data_control_source_v1_offer(src->source.ext, "text/plain;charset=utf-8");
+			ext_data_control_source_v1_offer(src->source.ext, "text/plain");
+			ext_data_control_source_v1_offer(src->source.ext, "UTF8_STRING");
+		} else {
+			ext_data_control_source_v1_offer(src->source.ext, mime);
+		}
 		ext_data_control_device_v1_set_selection(g_clip.ext_device, src->source.ext);
 	} else if (g_clip.proto == CLIP_PROTO_WLR) {
 		src->kind = CLIP_BACKEND_WLR;
@@ -688,7 +694,13 @@ int clipboard_set(const char *mime, const void *data, size_t n)
 		if (!src->source.wlr)
 			goto fail_src;
 		zwlr_data_control_source_v1_add_listener(src->source.wlr, &wlr_source_listener, src);
-		zwlr_data_control_source_v1_offer(src->source.wlr, mime);
+		if (is_text_mime(mime)) {
+			zwlr_data_control_source_v1_offer(src->source.wlr, "text/plain;charset=utf-8");
+			zwlr_data_control_source_v1_offer(src->source.wlr, "text/plain");
+			zwlr_data_control_source_v1_offer(src->source.wlr, "UTF8_STRING");
+		} else {
+			zwlr_data_control_source_v1_offer(src->source.wlr, mime);
+		}
 		zwlr_data_control_device_v1_set_selection(g_clip.wlr_device, src->source.wlr);
 	} else {
 		goto fail_src;
@@ -708,6 +720,15 @@ fail_src:
 	return -1;
 }
 
+static int64_t now_ms(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000L;
+}
+
 static int clip_read_offer_pipe(int read_fd, unsigned char **out, size_t *out_len)
 {
 	unsigned char chunk[4096];
@@ -715,6 +736,8 @@ static int clip_read_offer_pipe(int read_fd, unsigned char **out, size_t *out_le
 	size_t len = 0;
 	size_t cap = 0;
 	bool eof = false;
+	int64_t deadline = now_ms() + 2000;
+	const size_t max_bytes = 16u * 1024u * 1024u;
 
 	if (fcntl(read_fd, F_SETFL, O_NONBLOCK) < 0)
 		return -1;
@@ -723,6 +746,10 @@ static int clip_read_offer_pipe(int read_fd, unsigned char **out, size_t *out_le
 		ssize_t r = read(read_fd, chunk, sizeof(chunk));
 
 		if (r > 0) {
+			if ((size_t)r > max_bytes - len) {
+				free(buf);
+				return -1;
+			}
 			if (len + (size_t)r > cap) {
 				size_t new_cap = cap ? cap * 2 : 4096;
 
@@ -747,11 +774,54 @@ static int clip_read_offer_pipe(int read_fd, unsigned char **out, size_t *out_le
 		}
 		if (errno == EINTR)
 			continue;
-		if (errno != EAGAIN)
-			return -1;
-		if (clip_dispatch_timeout(5000) < 0) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK) {
 			free(buf);
 			return -1;
+		}
+
+		{
+			int64_t rem = deadline - now_ms();
+			struct pollfd pfds[2];
+			int pret;
+
+			if (rem <= 0) {
+				free(buf);
+				return -1;
+			}
+			while (wl_display_prepare_read(g_clip.display) != 0) {
+				if (wl_display_dispatch_pending(g_clip.display) < 0) {
+					free(buf);
+					return -1;
+				}
+			}
+			if (wl_display_flush(g_clip.display) < 0 && errno != EAGAIN) {
+				wl_display_cancel_read(g_clip.display);
+				free(buf);
+				return -1;
+			}
+			pfds[0].fd = read_fd;
+			pfds[0].events = POLLIN;
+			pfds[0].revents = 0;
+			pfds[1].fd = wl_display_get_fd(g_clip.display);
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+			pret = poll(pfds, 2, (int)rem);
+			if (pret <= 0) {
+				wl_display_cancel_read(g_clip.display);
+				if (pret < 0 && errno == EINTR)
+					continue;
+				free(buf);
+				return -1;
+			}
+			if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+				if (wl_display_read_events(g_clip.display) < 0 ||
+				    wl_display_dispatch_pending(g_clip.display) < 0) {
+					free(buf);
+					return -1;
+				}
+			} else {
+				wl_display_cancel_read(g_clip.display);
+			}
 		}
 	}
 
@@ -767,11 +837,9 @@ int clipboard_pump(void)
 	char path[108];
 
 	if (read_ekran_path(path, sizeof path) == 0 && strcmp(path, clip_bound) != 0) {
-		if (setenv("WAYLAND_DISPLAY", path, 1) == 0) {
-			clipboard_drop();
-			if (clipboard_init() == 0)
-				snprintf(clip_bound, sizeof clip_bound, "%s", path);
-		}
+		clipboard_drop();
+		if (clipboard_init_display(path) == 0)
+			snprintf(clip_bound, sizeof clip_bound, "%s", path);
 	}
 
 	if (!g_clip.initialized || !g_clip.display)
@@ -830,11 +898,17 @@ int clipboard_has(const char *mime)
 	return clip_offer_has_mime(g_clip.selection, mime) ? 1 : 0;
 }
 
+int clipboard_is_owner(void)
+{
+	return (g_clip.initialized && g_clip.live_source != NULL) ? 1 : 0;
+}
+
 int clipboard_get(const char *mime, void **data, size_t *n)
 {
 	int pipefd[2];
 	unsigned char *buf = NULL;
 	size_t len = 0;
+	const char *target_mime = NULL;
 
 	if (!g_clip.initialized || !mime || !data || !n)
 		return -1;
@@ -846,17 +920,36 @@ int clipboard_get(const char *mime, void **data, size_t *n)
 		return -1;
 	}
 
-	if (!g_clip.selection || !clip_offer_has_mime(g_clip.selection, mime))
+	if (!g_clip.selection)
+		return -1;
+
+	if (clip_offer_has_mime(g_clip.selection, mime)) {
+		target_mime = mime;
+	} else if (is_text_mime(mime)) {
+		static const char *const fallbacks[] = {
+			"text/plain;charset=utf-8",
+			"text/plain",
+			"UTF8_STRING",
+		};
+		for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
+			if (clip_offer_has_mime(g_clip.selection, fallbacks[i])) {
+				target_mime = fallbacks[i];
+				break;
+			}
+		}
+	}
+	if (!target_mime)
 		return -1;
 
 	if (pipe(pipefd) < 0)
 		return -1;
 
 	if (g_clip.selection->kind == CLIP_BACKEND_EXT)
-		ext_data_control_offer_v1_receive(g_clip.selection->obj.ext, mime, pipefd[1]);
+		ext_data_control_offer_v1_receive(g_clip.selection->obj.ext, target_mime, pipefd[1]);
 	else
-		zwlr_data_control_offer_v1_receive(g_clip.selection->obj.wlr, mime, pipefd[1]);
+		zwlr_data_control_offer_v1_receive(g_clip.selection->obj.wlr, target_mime, pipefd[1]);
 	close(pipefd[1]);
+	wl_display_flush(g_clip.display);
 
 	if (clip_read_offer_pipe(pipefd[0], &buf, &len) < 0) {
 		close(pipefd[0]);

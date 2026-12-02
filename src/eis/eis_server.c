@@ -128,6 +128,14 @@ static atomic_bool g_initialized;
 #define CRD_EIS_MAX_CLIENTS 8
 static struct eis_client *g_bound[CRD_EIS_MAX_CLIENTS];
 static unsigned g_device_generation;
+static atomic_uint g_regions_generation;
+static unsigned g_device_regions_generation;
+
+void
+eis_server_notify_regions_changed(void)
+{
+	atomic_fetch_add(&g_regions_generation, 1);
+}
 
 static void
 bound_add(struct eis_client *client)
@@ -255,6 +263,7 @@ create_bound_device(struct eis_seat *seat, bool with_text)
 	struct eis_device *device;
 
 	g_device_generation = eis_xkb_keymap_generation();
+	g_device_regions_generation = atomic_load(&g_regions_generation);
 	device = new_bound_device(seat, with_text);
 	if (device) {
 		eis_device_add(device);
@@ -262,18 +271,20 @@ create_bound_device(struct eis_seat *seat, bool with_text)
 	return device;
 }
 
-/* Masaüstü değişince sanal klavye yeni haritayı yayımlar. CRD metni tuşa
- * aygıtın haritasıyla çevirir, harita aygıt eklenirken sabitlenir; bu yüzden
- * aygıt aynı yetenekle yeni haritayla yeniden eklenir. Kurulamazsa eskisi kalır. */
+/* Masaüstü veya ekran düzeni değişince aygıt yeni harita/bölgelerle eklenir.
+ * CRD eski cihazı kesintiye uğratmadan önce yenisini görmelidir (button_devices_). */
 static void
 refresh_devices(void)
 {
 	unsigned generation = eis_xkb_keymap_generation();
+	unsigned reg_gen = atomic_load(&g_regions_generation);
 
-	if (generation == g_device_generation) {
+	if (generation == g_device_generation &&
+	    reg_gen == g_device_regions_generation) {
 		return;
 	}
 	g_device_generation = generation;
+	g_device_regions_generation = reg_gen;
 	for (size_t i = 0; i < CRD_EIS_MAX_CLIENTS; i++) {
 		struct eis_client *client = g_bound[i];
 		struct eis_device *old;
@@ -289,14 +300,14 @@ refresh_devices(void)
 		fresh = new_bound_device(eis_device_get_seat(old),
 					 eis_device_has_capability(old, EIS_DEVICE_CAP_TEXT));
 		if (!fresh) {
-			fprintf(stderr, "crd-eis: yeni haritayla aygıt kurulamadı, eskisi kalıyor\n");
+			fprintf(stderr, "crd-eis: yeni düzenle aygıt kurulamadı, eskisi kalıyor\n");
 			continue;
 		}
-		eis_device_remove(old);
-		eis_device_unref(old);
 		eis_device_add(fresh);
 		eis_client_set_user_data(client, fresh);
-		fprintf(stderr, "crd-eis: aygıt yeni klavye haritasıyla yeniden eklendi: %s\n",
+		eis_device_remove(old);
+		eis_device_unref(old);
+		fprintf(stderr, "crd-eis: aygıt güncel harita ve bölgelerle yenilendi: %s\n",
 			eis_xkb_keymap_source());
 	}
 }

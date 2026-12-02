@@ -11,6 +11,9 @@ struct xkb_keymap;
  * düzeni, hiçbiri yoksa xkbcommon varsayılanı. Düzen adı kodda sabit değildir. */
 int crd_xkb_keymap_from_session(struct xkb_context *ctx, struct xkb_keymap **out,
 				char *source, size_t source_len);
+int crd_xkb_keymap_from_display(struct xkb_context *ctx, const char *wl_display,
+				struct xkb_keymap **out, char *source,
+				size_t source_len);
 
 /* Sanal klavyenin kullandığı haritayı EIS aygıtı için yayımlar; CRD metni
  * tuşa bu haritayla çevirdiği için iki taraf aynı metni görmelidir. Metin

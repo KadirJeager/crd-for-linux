@@ -260,10 +260,10 @@ static const struct wl_registry_listener kbd_registry_listener = {
 
 /* Kompozitörün wl_keyboard.keymap olayı. Başarısızsa *out dokunulmaz. */
 static int
-keymap_from_wl_keyboard(struct xkb_context *ctx, struct xkb_keymap **out, char *source,
-			size_t source_len)
+keymap_from_wl_keyboard(struct xkb_context *ctx, const char *wl_display,
+			struct xkb_keymap **out, char *source, size_t source_len)
 {
-	const char *wl_name = getenv("WAYLAND_DISPLAY");
+	const char *wl_name = (wl_display && wl_display[0]) ? wl_display : getenv("WAYLAND_DISPLAY");
 	struct wl_display *display = NULL;
 	struct wl_registry *registry = NULL;
 	struct kbd_src src;
@@ -278,7 +278,7 @@ keymap_from_wl_keyboard(struct xkb_context *ctx, struct xkb_keymap **out, char *
 		return -ENOENT;
 	}
 	memset(&src, 0, sizeof src);
-	display = wl_display_connect(NULL);
+	display = wl_display_connect(wl_display && wl_display[0] ? wl_display : NULL);
 	if (!display) {
 		fprintf(stderr, "crd-xkb: wl_display_connect başarısız (%s)\n", wl_name);
 		return -ECONNREFUSED;
@@ -633,8 +633,8 @@ keymap_from_xkbcommon_default(struct xkb_context *ctx, struct xkb_keymap **out, 
 }
 
 int
-crd_xkb_keymap_from_session(struct xkb_context *ctx, struct xkb_keymap **out, char *source,
-			    size_t source_len)
+crd_xkb_keymap_from_display(struct xkb_context *ctx, const char *wl_display,
+			    struct xkb_keymap **out, char *source, size_t source_len)
 {
 	int rc;
 
@@ -643,7 +643,7 @@ crd_xkb_keymap_from_session(struct xkb_context *ctx, struct xkb_keymap **out, ch
 	}
 	*out = NULL;
 	source[0] = '\0';
-	rc = keymap_from_wl_keyboard(ctx, out, source, source_len);
+	rc = keymap_from_wl_keyboard(ctx, wl_display, out, source, source_len);
 	if (rc == 0) {
 		return 0;
 	}
@@ -656,6 +656,14 @@ crd_xkb_keymap_from_session(struct xkb_context *ctx, struct xkb_keymap **out, ch
 		return 0;
 	}
 	return keymap_from_xkbcommon_default(ctx, out, source, source_len);
+}
+
+int
+crd_xkb_keymap_from_session(struct xkb_context *ctx, struct xkb_keymap **out, char *source,
+			    size_t source_len)
+{
+	return crd_xkb_keymap_from_display(ctx, getenv("WAYLAND_DISPLAY"), out, source,
+					   source_len);
 }
 
 int

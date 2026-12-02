@@ -13,5 +13,7 @@ void eis_server_set_capture_streams(
     int (*stream_info_at)(int index, struct crd_stream_info *out));
 /* Her çağrı yeni bir istemci soketi döner. Çağıran kapatır. */
 int eis_open_client_fd(void);
+/* Çıktı düzeni/boyutu değişince EIS aygıt bölgelerini yeniletir. */
+void eis_server_notify_regions_changed(void);
 
 #endif

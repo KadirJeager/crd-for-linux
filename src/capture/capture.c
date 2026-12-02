@@ -223,7 +223,21 @@ static struct {
 	int sync_ready;
 	char connected_wl[108];
 	unsigned int tick_count;
+	int scale_dirty;
 } g;
+
+static void (*g_layout_change_cb)(void);
+
+void capture_set_layout_change_cb(void (*cb)(void))
+{
+	g_layout_change_cb = cb;
+}
+
+static void notify_layout_change(void)
+{
+	if (g_layout_change_cb)
+		g_layout_change_cb();
+}
 
 static int32_t stream_cap_w(const struct capture_stream *s)
 {
@@ -956,7 +970,10 @@ static void on_scale(void *data, struct wl_output *output, int32_t scale)
 {
 	struct output_info *o = data;
 	(void)output;
-	o->scale = scale;
+	if (o->scale != scale) {
+		o->scale = scale;
+		g.scale_dirty = 1;
+	}
 }
 
 static void on_name(void *data, struct wl_output *output, const char *name)
@@ -1233,15 +1250,23 @@ static void on_tick(void)
 	wl_display_flush(g.display);
 }
 
-static int setup_wayland(void);
+static int setup_wayland(const char *wl_display);
 static int start_pipewire_stream(struct capture_stream *s);
 
 static void release_wayland_client(void)
 {
+	for (int i = 0; i < g.nalloc; i++) {
+		struct capture_stream *s = g.streams[i];
+		if (!s)
+			continue;
+		plane_destroy_buffer(&s->screen);
+		plane_destroy_buffer(&s->cursor_plane);
+	}
 	if (g.display)
 		wl_display_disconnect(g.display);
 	g.display = NULL;
 	g.connected_wl[0] = '\0';
+	g.scale_dirty = 0;
 	g.registry = NULL;
 	g.shm = NULL;
 	g.seat = NULL;
@@ -1307,6 +1332,7 @@ static int reconnect_wayland(void)
 
 	for (;;) {
 		char path[108];
+		const char *use_wl = NULL;
 
 		pthread_mutex_lock(&g.mu);
 		if (g.stop || g.fatal) {
@@ -1315,9 +1341,9 @@ static int reconnect_wayland(void)
 		}
 		pthread_mutex_unlock(&g.mu);
 		if (read_ekran_path(path, sizeof path) == 0)
-			setenv("WAYLAND_DISPLAY", path, 1);
-		if (setup_wayland() == 0) {
-			const char *wl = getenv("WAYLAND_DISPLAY");
+			use_wl = path;
+		if (setup_wayland(use_wl) == 0) {
+			const char *wl = g.connected_wl[0] ? g.connected_wl : getenv("WAYLAND_DISPLAY");
 			if (!g.kwin && g.pw_loop) {
 				for (int i = 0; i < g.nstreams; i++) {
 					struct capture_stream *s = g.streams[i];
@@ -1331,6 +1357,8 @@ static int reconnect_wayland(void)
 			g.fatal = 0;
 			g.fatal_msg = NULL;
 			pthread_mutex_unlock(&g.mu);
+			g.scale_dirty = 0;
+			notify_layout_change();
 			fprintf(stderr, "crd-capture: ekran yeniden bağlandı %s (%d akış)\n",
 				wl ? wl : "(varsayılan)", g.nstreams);
 			return 0;
@@ -1346,6 +1374,50 @@ static int reconnect_wayland(void)
 		pthread_mutex_unlock(&g.mu);
 		usleep(250000);
 	}
+}
+
+static void refresh_output_layout(void)
+{
+	struct crd_cikti wants[MAX_OUTPUTS];
+	int nwant;
+	int changed = 0;
+
+	g.scale_dirty = 0;
+	if (!g.connected_wl[0])
+		return;
+	nwant = crd_cikti_listele_at(g.connected_wl, wants, MAX_OUTPUTS);
+	if (nwant <= 0)
+		return;
+
+	pthread_mutex_lock(&g.mu);
+	for (int i = 0; i < g.nstreams; i++) {
+		struct capture_stream *s = g.streams[i];
+
+		if (!s || !s->active)
+			continue;
+		for (int k = 0; k < nwant; k++) {
+			if (strcmp(s->output_name, wants[k].name) != 0)
+				continue;
+			if (s->info.x != wants[k].x || s->info.y != wants[k].y ||
+			    s->info.width != wants[k].width ||
+			    s->info.height != wants[k].height) {
+				s->logical_x = wants[k].x;
+				s->logical_y = wants[k].y;
+				s->logical_w = wants[k].width;
+				s->logical_h = wants[k].height;
+				s->info.x = wants[k].x;
+				s->info.y = wants[k].y;
+				s->info.width = wants[k].width;
+				s->info.height = wants[k].height;
+				s->force_full_damage = 1;
+				changed = 1;
+			}
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g.mu);
+	if (changed)
+		notify_layout_change();
 }
 
 static void *wayland_thread(void *arg)
@@ -1401,6 +1473,8 @@ static void *wayland_thread(void *arg)
 				return NULL;
 			continue;
 		}
+		if (g.scale_dirty)
+			refresh_output_layout();
 		for (int i = 0; i < g.nstreams; i++) {
 			if (g.streams[i] && g.streams[i]->active && g.streams[i]->screen.stopped) {
 				any_stopped = 1;
@@ -2563,7 +2637,7 @@ static int retarget_stream_size(struct capture_stream *s)
 	struct spa_pod_builder b;
 	const struct spa_pod *params[2];
 	int32_t w, h, stride, bytes;
-	uint32_t old_bw, old_bh;
+	uint32_t old_bw, old_bh, old_ow, old_oh;
 
 	if (!s || !s->stream || !g.pw_loop)
 		return 0;
@@ -2580,6 +2654,12 @@ static int retarget_stream_size(struct capture_stream *s)
 	old_bh = s->buf_h;
 	s->buf_w = (uint32_t)w;
 	s->buf_h = (uint32_t)h;
+	pthread_mutex_lock(&g.mu);
+	old_ow = s->out_w;
+	old_oh = s->out_h;
+	s->out_w = (uint32_t)w;
+	s->out_h = (uint32_t)h;
+	pthread_mutex_unlock(&g.mu);
 	spa_pod_builder_init(&b, podmem, sizeof podmem);
 	params[0] = build_format(&b, s);
 	params[1] = spa_pod_builder_add_object(&b,
@@ -2594,6 +2674,10 @@ static int retarget_stream_size(struct capture_stream *s)
 	    pw_stream_update_params(s->stream, params, 2) < 0) {
 		s->buf_w = old_bw;
 		s->buf_h = old_bh;
+		pthread_mutex_lock(&g.mu);
+		s->out_w = old_ow;
+		s->out_h = old_oh;
+		pthread_mutex_unlock(&g.mu);
 		pw_thread_loop_unlock(g.pw_loop);
 		log_err("akış boyutu güncellenemedi");
 		return -1;
@@ -2631,20 +2715,19 @@ static struct capture_stream *ensure_stream_slot(int idx)
 	return g.streams[idx];
 }
 
-static int setup_wayland(void)
+static int setup_wayland(const char *wl_display)
 {
 	struct crd_cikti wants[MAX_OUTPUTS];
 	int nwant;
+	const char *wl;
 
-	g.display = wl_display_connect(NULL);
+	wl = (wl_display && wl_display[0]) ? wl_display : getenv("WAYLAND_DISPLAY");
+	g.display = wl_display_connect(wl_display && wl_display[0] ? wl_display : NULL);
 	if (!g.display) {
 		log_err("wayland görüntüsüne bağlanılamadı");
 		return -1;
 	}
-	{
-		const char *wl = getenv("WAYLAND_DISPLAY");
-		snprintf(g.connected_wl, sizeof g.connected_wl, "%s", wl ? wl : "");
-	}
+	snprintf(g.connected_wl, sizeof g.connected_wl, "%s", wl ? wl : "");
 	g.registry = wl_display_get_registry(g.display);
 	wl_registry_add_listener(g.registry, &registry_listener, NULL);
 	if (wl_display_roundtrip(g.display) < 0 || wl_display_roundtrip(g.display) < 0) {
@@ -2658,7 +2741,7 @@ static int setup_wayland(void)
 			"crd-capture: eksik nesne shm=%d kaynak=%d yakalama=%d koltuk=%d işaretçi=%d çıkış=%d WAYLAND_DISPLAY=%s\n",
 			g.shm != NULL, g.src_mgr != NULL, g.cap_mgr != NULL, g.seat != NULL,
 			g.pointer != NULL, g.noutputs,
-			getenv("WAYLAND_DISPLAY") ? getenv("WAYLAND_DISPLAY") : "(yok)");
+			wl && wl[0] ? wl : "(yok)");
 		return -1;
 	}
 	if (g.output_overflow) {
@@ -2666,17 +2749,19 @@ static int setup_wayland(void)
 		return -1;
 	}
 
-	nwant = crd_cikti_listele(wants, MAX_OUTPUTS);
+	nwant = crd_cikti_listele_at(wl, wants, MAX_OUTPUTS);
 	if (nwant <= 0) {
 		log_err("çıktı seçilemedi");
 		return -1;
 	}
 
+	pthread_mutex_lock(&g.mu);
 	for (int i = 0; i < g.nalloc; i++) {
 		if (g.streams[i])
 			g.streams[i]->active = 0;
 	}
 	g.nstreams = 0;
+	pthread_mutex_unlock(&g.mu);
 
 	for (int k = 0; k < nwant; k++) {
 		struct output_info *matched = NULL;
@@ -2701,8 +2786,10 @@ static int setup_wayland(void)
 			log_err("düğüm adı türetilemedi");
 			return -1;
 		}
+		pthread_mutex_lock(&g.mu);
 		s = ensure_stream_slot(k);
 		if (!s) {
+			pthread_mutex_unlock(&g.mu);
 			log_err("akış yapısı ayrılamadı");
 			return -1;
 		}
@@ -2720,24 +2807,25 @@ static int setup_wayland(void)
 			fprintf(stderr, "crd-capture: çıktı düğümü %s, kurulu düğüm %s duruyor\n",
 				derived, s->node_name);
 		}
+		prev_w = s->info.width;
+		prev_h = s->info.height;
+		pthread_mutex_unlock(&g.mu);
 		fprintf(stderr, "crd-capture: düğüm[%d] %s (%dx%d +%d,%d)\n",
 			k, s->node_name, s->logical_w, s->logical_h,
 			s->logical_x, s->logical_y);
 
-		pthread_mutex_lock(&g.mu);
-		prev_w = s->info.width;
-		prev_h = s->info.height;
-		pthread_mutex_unlock(&g.mu);
 		new_w = s->logical_w;
 		new_h = s->logical_h;
 		size_changed = new_w != prev_w || new_h != prev_h;
 
 		if (g.kwin) {
+			pthread_mutex_lock(&g.mu);
 			s->cap_w = new_w;
 			s->cap_h = new_h;
+			g.nstreams++;
+			pthread_mutex_unlock(&g.mu);
 			publish_output_info(s, s->chosen->x, s->chosen->y,
 					    new_w, new_h, s->chosen->name);
-			g.nstreams++;
 			continue;
 		}
 		s->source = ext_output_image_capture_source_manager_v1_create_source(
@@ -2763,7 +2851,9 @@ static int setup_wayland(void)
 		} else if (k == 0) {
 			fprintf(stderr, "crd-capture: işaretçi yok, imleç oturumu ertelendi\n");
 		}
+		pthread_mutex_lock(&g.mu);
 		g.nstreams++;
+		pthread_mutex_unlock(&g.mu);
 		if (prev_w > 0 && size_changed)
 			fprintf(stderr, "crd-capture: [%s] ekran %dx%d -> %dx%d\n",
 				s->output_name, prev_w, prev_h, new_w, new_h);
@@ -2966,7 +3056,7 @@ int capture_init(void)
 	g.sync_ready = 1;
 	g.timerfd = -1;
 
-	if (setup_wayland() < 0)
+	if (setup_wayland(NULL) < 0)
 		return -1;
 	if (g.kwin)
 		return kwin_start();

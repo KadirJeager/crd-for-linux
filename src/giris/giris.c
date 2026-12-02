@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <xkbcommon/xkbcommon-names.h>
@@ -39,7 +40,7 @@ static struct {
 	int inited;
 	int live;
 	char error[256];
-	char wl_name[64];
+	char wl_name[108];
 	int outputs_stale;
 
 	struct wl_display *display;
@@ -115,12 +116,12 @@ static struct output_slot *slot_for(int idx)
 /* Yakalama ile aynı kural: crd_cikti_listele. Her çıktının mantıksal konum
  * ve boyutu wl_output modunun üzerine yazılır; sanal işaretçi kendi çıktısına
  * bağlanır ve birincil çıktı g.chosen olur. */
-static int choose_output(void)
+static int choose_output(const char *wl_display)
 {
 	struct crd_cikti list[MAX_OUTPUTS];
 	int n;
 
-	n = crd_cikti_listele(list, MAX_OUTPUTS);
+	n = crd_cikti_listele_at(wl_display, list, MAX_OUTPUTS);
 	if (n <= 0) {
 		set_error("çıktı seçilemedi");
 		return -ENOENT;
@@ -461,7 +462,18 @@ static int submit(const struct giris_rec *rec)
 
 static uint32_t event_time_ms(struct eis_event *event)
 {
-	return (uint32_t)(eis_event_get_time(event) / 1000u);
+	uint64_t us = eis_event_get_time(event);
+
+	if (us == 0) {
+		struct timespec ts;
+
+		if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+			return (uint32_t)((uint64_t)ts.tv_sec * 1000u +
+			                  (uint64_t)(ts.tv_nsec / 1000000L));
+		}
+		return 0;
+	}
+	return (uint32_t)(us / 1000u);
 }
 
 static int emit_axis_pair(uint32_t time_ms, uint32_t axis, enum giris_rec_kind kind,
@@ -498,30 +510,42 @@ static int emit_axis_pair(uint32_t time_ms, uint32_t axis, enum giris_rec_kind k
 	return 0;
 }
 
-static int emit_scroll_component(uint32_t time_ms, uint32_t axis, double amount,
-                                 int discrete_event)
+static int emit_scroll_discrete_clicks(uint32_t time_ms, uint32_t axis,
+                                       int32_t clicks)
 {
-	double units;
-	int32_t clicks;
-	int32_t v120;
+	int32_t step;
+	int32_t count;
 
-	if (amount == 0.0) {
+	if (clicks == 0) {
 		return 0;
 	}
-	if (discrete_event) {
-		v120 = (int32_t)amount;
-		clicks = v120 / GIRIS_SCROLL_STEP_V120;
-		units = (double)v120 / (double)GIRIS_SCROLL_STEP_V120 *
-		        GIRIS_SCROLL_STEP_UNITS;
-		if (clicks == 0 && v120 != 0) {
-			return emit_axis_pair(time_ms, axis, GIRIS_REC_AXIS, units,
-			                      0, WL_POINTER_AXIS_SOURCE_WHEEL);
-		}
-		return emit_axis_pair(time_ms, axis, GIRIS_REC_AXIS_DISCRETE, units,
-		                      clicks, WL_POINTER_AXIS_SOURCE_WHEEL);
+	step = clicks > 0 ? 1 : -1;
+	count = clicks > 0 ? clicks : -clicks;
+	if (count > GIRIS_SCROLL_MAX_CLICKS) {
+		count = GIRIS_SCROLL_MAX_CLICKS;
 	}
-	return emit_axis_pair(time_ms, axis, GIRIS_REC_AXIS, amount, 0,
-	                      WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+	for (int32_t i = 0; i < count; i++) {
+		int rc = emit_axis_pair(time_ms, axis, GIRIS_REC_AXIS_DISCRETE,
+		                        (double)step * GIRIS_SCROLL_STEP_UNITS,
+		                        step, WL_POINTER_AXIS_SOURCE_WHEEL);
+		if (rc != 0) {
+			return rc;
+		}
+		if (i + 1 < count) {
+			struct giris_rec rec;
+
+			memset(&rec, 0, sizeof(rec));
+			rec.kind = GIRIS_REC_POINTER_FRAME;
+			rec.output_idx = g.active_output;
+			rec.time_ms = time_ms;
+			rc = submit(&rec);
+			if (rc != 0) {
+				return rc;
+			}
+			g.pointer_dirty = 0;
+		}
+	}
+	return 0;
 }
 
 static int emit_axis_stop(uint32_t time_ms, uint32_t axis, int cancel)
@@ -1092,24 +1116,57 @@ static int handle_text_keysym(struct eis_event *event)
 static int handle_scroll(struct eis_event *event, int discrete_event)
 {
 	uint32_t time_ms = event_time_ms(event);
-	double dx;
-	double dy;
 	int rc;
 
-	if (discrete_event) {
-		dx = (double)eis_event_scroll_get_discrete_dx(event);
-		dy = (double)eis_event_scroll_get_discrete_dy(event);
-	} else {
-		dx = eis_event_scroll_get_dx(event);
-		dy = eis_event_scroll_get_dy(event);
+	if (!discrete_event) {
+		double dx = eis_event_scroll_get_dx(event) * GIRIS_SCROLL_DELTA_COMP;
+		double dy = eis_event_scroll_get_dy(event) * GIRIS_SCROLL_DELTA_COMP;
+
+		if (dx != 0.0) {
+			rc = emit_axis_pair(time_ms, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+			                    GIRIS_REC_AXIS, dx, 0,
+			                    WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+			if (rc != 0) {
+				return rc;
+			}
+		}
+		if (dy != 0.0) {
+			return emit_axis_pair(time_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
+			                      GIRIS_REC_AXIS, dy, 0,
+			                      WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+		}
+		return 0;
 	}
-	rc = emit_scroll_component(time_ms, WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx,
-	                           discrete_event);
-	if (rc != 0) {
-		return rc;
+
+	{
+		int32_t dx = eis_event_scroll_get_discrete_dx(event);
+		int32_t dy = eis_event_scroll_get_discrete_dy(event);
+
+		if (dx != 0 && dy == 0 && (dx % GIRIS_SCROLL_STEP_V120) == 0) {
+			return emit_scroll_discrete_clicks(
+			    time_ms, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+			    dx / GIRIS_SCROLL_STEP_V120);
+		}
+		if (dy != 0 && dx == 0 && (dy % GIRIS_SCROLL_STEP_V120) == 0) {
+			return emit_scroll_discrete_clicks(
+			    time_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
+			    dy / GIRIS_SCROLL_STEP_V120);
+		}
+		if (dx != 0) {
+			rc = emit_axis_pair(time_ms, WL_POINTER_AXIS_HORIZONTAL_SCROLL,
+			                    GIRIS_REC_AXIS, (double)dx, 0,
+			                    WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+			if (rc != 0) {
+				return rc;
+			}
+		}
+		if (dy != 0) {
+			return emit_axis_pair(time_ms, WL_POINTER_AXIS_VERTICAL_SCROLL,
+			                      GIRIS_REC_AXIS, (double)dy, 0,
+			                      WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+		}
 	}
-	return emit_scroll_component(time_ms, WL_POINTER_AXIS_VERTICAL_SCROLL, dy,
-	                             discrete_event);
+	return 0;
 }
 
 static int handle_scroll_end(struct eis_event *event, int cancel)
@@ -1146,8 +1203,8 @@ static int handle_frame(struct eis_event *event)
 	return rc;
 }
 
-static int connect_wayland(void);
-static int load_session_keymap(void);
+static int connect_wayland(const char *wl_display);
+static int load_session_keymap(const char *wl_display);
 
 static void giris_drop_wayland(void)
 {
@@ -1236,7 +1293,7 @@ static void poll_wayland_nonblock(void)
 
 static int giris_follow_ekran(void)
 {
-	char path[64];
+	char path[108];
 	int dead;
 	int session_changed;
 
@@ -1248,9 +1305,7 @@ static int giris_follow_ekran(void)
 		return 0;
 	session_changed = (g.wl_name[0] == '\0' || strcmp(path, g.wl_name) != 0);
 	giris_drop_wayland();
-	if (setenv("WAYLAND_DISPLAY", path, 1) != 0)
-		return -errno;
-	if (connect_wayland() != 0) {
+	if (connect_wayland(path) != 0) {
 		giris_drop_wayland();
 		g.wl_name[0] = '\0';
 		return -EAGAIN;
@@ -1260,7 +1315,7 @@ static int giris_follow_ekran(void)
 	   Aynı oturumdaki çıktı sök-takında kendi sanal klavyemizin haritasını
 	   geri okumamak için yalnız oturum yolu değişince harita yenilenir. */
 	if (session_changed) {
-		if (load_session_keymap() != 0) {
+		if (load_session_keymap(path) != 0) {
 			fprintf(stderr, "crd-giris: %s haritası okunamadı, önceki kalıyor: %s\n", path,
 			        g.error);
 		} else {
@@ -1548,7 +1603,7 @@ static void fill_layouts(struct xkb_keymap *keymap)
 /* Haritayı o anki WAYLAND_DISPLAY'den okur. Başarısızsa eski harita kalır.
  * Okuma, bu bağlantıda sanal klavyemiz tuş basmadan yapılmalı; kompozitör
  * son etkin klavyenin haritasını verir ve o bizimki olabilir. */
-static int load_session_keymap(void)
+static int load_session_keymap(const char *wl_display)
 {
 	struct xkb_context *ctx = NULL;
 	struct xkb_keymap *keymap = NULL;
@@ -1562,7 +1617,8 @@ static int load_session_keymap(void)
 		set_error("xkb_context_new başarısız");
 		return -ENOMEM;
 	}
-	ret = crd_xkb_keymap_from_session(ctx, &keymap, source, sizeof source);
+	ret = crd_xkb_keymap_from_display(ctx, wl_display, &keymap, source,
+	                                  sizeof source);
 	if (ret != 0 || !keymap) {
 		set_error("klavye haritası yüklenemedi");
 		ret = ret != 0 ? ret : -EINVAL;
@@ -1620,9 +1676,9 @@ out:
 	return ret;
 }
 
-static int connect_wayland(void)
+static int connect_wayland(const char *wl_display)
 {
-	const char *name = getenv("WAYLAND_DISPLAY");
+	const char *name = (wl_display && wl_display[0]) ? wl_display : getenv("WAYLAND_DISPLAY");
 	int rc;
 
 	if (!name || name[0] == '\0') {
@@ -1630,7 +1686,7 @@ static int connect_wayland(void)
 		return -ENOENT;
 	}
 	snprintf(g.wl_name, sizeof(g.wl_name), "%s", name);
-	g.display = wl_display_connect(NULL);
+	g.display = wl_display_connect(wl_display && wl_display[0] ? wl_display : NULL);
 	if (!g.display) {
 		set_error("wl_display_connect başarısız");
 		return -ECONNREFUSED;
@@ -1668,7 +1724,7 @@ static int connect_wayland(void)
 		set_error("wl_seat bağlanamadı");
 		return -ENOENT;
 	}
-	if (choose_output() != 0) {
+	if (choose_output(name) != 0) {
 		return -ENOENT;
 	}
 	rc = 0;
@@ -1685,11 +1741,11 @@ int giris_init(void)
 	memset(&g, 0, sizeof(g));
 	g.chosen = -1;
 	g.active_output = -1;
-	rc = connect_wayland();
+	rc = connect_wayland(NULL);
 	if (rc != 0) {
 		return rc;
 	}
-	rc = load_session_keymap();
+	rc = load_session_keymap(NULL);
 	if (rc != 0) {
 		return rc;
 	}
@@ -1769,7 +1825,7 @@ void giris_fini(void)
 		g.pointer_mgr = NULL;
 	}
 	if (g.fake) {
-		org_kde_kwin_fake_input_destroy(g.fake);
+		wl_proxy_destroy((struct wl_proxy *)g.fake);
 		g.fake = NULL;
 		g.fake_authed = 0;
 	}
@@ -1935,7 +1991,7 @@ int main(void)
 	const char *display = getenv("DISPLAY");
 	int rc;
 
-	rc = load_session_keymap();
+	rc = load_session_keymap(NULL);
 	if (rc != 0 || !g.keymap_text || g.keymap_text[0] == '\0' ||
 	    g.keymap_source[0] == '\0' || g.layouts[0] == '\0') {
 		fprintf(stderr, "keymap yedek başarısız: %s (%s)\n",

@@ -292,13 +292,13 @@ int crd_cikti_dugum_adi(const char *output_name, char *buf, size_t buflen)
 	return 0;
 }
 
-static int collect_outputs(struct state *st)
+static int collect_outputs(struct state *st, const char *wl_display)
 {
 	const char *wl_name;
 
 	memset(st, 0, sizeof *st);
-	wl_name = getenv("WAYLAND_DISPLAY");
-	st->display = wl_display_connect(NULL);
+	wl_name = (wl_display && wl_display[0]) ? wl_display : getenv("WAYLAND_DISPLAY");
+	st->display = wl_display_connect(wl_display && wl_display[0] ? wl_display : NULL);
 	if (!st->display) {
 		fprintf(stderr, "crd-cikti: Wayland görüntüsüne bağlanılamadı (WAYLAND_DISPLAY=%s)\n",
 			wl_name && wl_name[0] ? wl_name : "(yok)");
@@ -357,7 +357,7 @@ int crd_cikti_bul(struct crd_cikti *out)
 	if (!out)
 		return -1;
 	memset(out, 0, sizeof *out);
-	if (collect_outputs(&st) != 0)
+	if (collect_outputs(&st, NULL) != 0)
 		return -1;
 
 	env = getenv("CRD_OUTPUT");
@@ -433,7 +433,7 @@ int crd_cikti_bul(struct crd_cikti *out)
 	return 0;
 }
 
-int crd_cikti_listele(struct crd_cikti *out, int cap)
+int crd_cikti_listele_at(const char *wl_display, struct crd_cikti *out, int cap)
 {
 	struct state st;
 	const char *env;
@@ -443,7 +443,7 @@ int crd_cikti_listele(struct crd_cikti *out, int cap)
 	if (!out || cap <= 0)
 		return -1;
 	memset(out, 0, (size_t)cap * sizeof *out);
-	if (collect_outputs(&st) != 0)
+	if (collect_outputs(&st, wl_display) != 0)
 		return -1;
 
 	env = getenv("CRD_OUTPUT");
@@ -493,4 +493,9 @@ int crd_cikti_listele(struct crd_cikti *out, int cap)
 	}
 	destroy_state(&st);
 	return count;
+}
+
+int crd_cikti_listele(struct crd_cikti *out, int cap)
+{
+	return crd_cikti_listele_at(NULL, out, cap);
 }

@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <gio/gio.h>
@@ -223,11 +224,7 @@ struct CrdSession {
   gboolean started;
   gboolean eis_open;
   gboolean we_own;
-  gboolean own_confirmed;
-  gboolean owner_notified;
   uint64_t seen_clip_serial;
-  unsigned char *owned;
-  size_t owned_len;
   GPtrArray *xfers;
 };
 
@@ -374,7 +371,6 @@ session_free(gpointer data)
   }
   if (session->xfers != NULL)
     g_ptr_array_unref(session->xfers);
-  free(session->owned);
   g_free(session->sender);
   g_free(session->path);
   g_free(session);
@@ -817,8 +813,10 @@ emit_owner_changed(CrdSession *session, gboolean has_text)
 
   g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
   g_variant_builder_init(&mimes, G_VARIANT_TYPE("as"));
-  if (has_text)
+  if (has_text) {
+    g_variant_builder_add(&mimes, "s", "text/plain;charset=utf-8");
     g_variant_builder_add(&mimes, "s", "text/plain");
+  }
   g_variant_builder_add(&options, "{sv}", "mime_types", g_variant_builder_end(&mimes));
   g_variant_builder_add(&options, "{sv}", "session_is_owner", g_variant_new_boolean(FALSE));
 
@@ -835,43 +833,11 @@ emit_owner_changed(CrdSession *session, gboolean has_text)
 }
 
 static gboolean
-bytes_eq(const void *left, size_t left_len, const void *right, size_t right_len)
+clipboard_has_text(void)
 {
-  if (left_len != right_len)
-    return FALSE;
-  if (left_len == 0)
-    return TRUE;
-  return memcmp(left, right, left_len) == 0;
-}
-
-static int
-read_text_plain(unsigned char **out, size_t *out_len)
-{
-  void *first = NULL;
-  void *second = NULL;
-  size_t first_len = 0;
-  size_t second_len = 0;
-  int first_rc;
-  int second_rc;
-
-  *out = NULL;
-  *out_len = 0;
-  first_rc = clipboard_get("text/plain", &first, &first_len);
-  second_rc = clipboard_get("text/plain", &second, &second_len);
-  if (second_rc == 0) {
-    free(first);
-    *out = second;
-    *out_len = second_len;
-    return 0;
-  }
-  free(second);
-  if (first_rc == 0) {
-    *out = first;
-    *out_len = first_len;
-    return 0;
-  }
-  free(first);
-  return -1;
+  return clipboard_has("text/plain;charset=utf-8") == 1 ||
+         clipboard_has("text/plain") == 1 ||
+         clipboard_has("UTF8_STRING") == 1;
 }
 
 static gboolean
@@ -889,59 +855,25 @@ clipboard_poll_cb(gpointer user_data)
   g_hash_table_iter_init(&iter, server->sessions);
   while (g_hash_table_iter_next(&iter, NULL, &value)) {
     CrdSession *session = value;
-    unsigned char *current = NULL;
-    size_t current_len = 0;
     uint64_t serial = clipboard_selection_serial();
-    int rc;
 
-    if (!session->we_own) {
-      if (session->seen_clip_serial != serial) {
+    if (session->we_own) {
+      if (clipboard_is_owner() == 1) {
         session->seen_clip_serial = serial;
-        emit_owner_changed(session, clipboard_has("text/plain") == 1);
+        continue;
       }
+      session->we_own = FALSE;
+      session->seen_clip_serial = serial;
+      emit_owner_changed(session, clipboard_has_text());
       continue;
     }
-    if (session->owner_notified)
-      continue;
 
-    rc = read_text_plain(&current, &current_len);
-    if (!session->own_confirmed) {
-      if (rc == 0 && bytes_eq(current, current_len, session->owned, session->owned_len))
-        session->own_confirmed = TRUE;
-      free(current);
-      continue;
+    if (session->seen_clip_serial != serial) {
+      session->seen_clip_serial = serial;
+      emit_owner_changed(session, clipboard_has_text());
     }
-    if (rc == 0 && bytes_eq(current, current_len, session->owned, session->owned_len)) {
-      free(current);
-      continue;
-    }
-    session->we_own = FALSE;
-    session->owner_notified = TRUE;
-    session->seen_clip_serial = serial;
-    emit_owner_changed(session, rc == 0);
-    free(current);
   }
   return G_SOURCE_CONTINUE;
-}
-
-static gboolean
-remember_owned_text(CrdSession *session, const unsigned char *data, size_t len)
-{
-  unsigned char *copy = NULL;
-
-  if (len > 0) {
-    copy = malloc(len);
-    if (copy == NULL)
-      return FALSE;
-    memcpy(copy, data, len);
-  }
-  free(session->owned);
-  session->owned = copy;
-  session->owned_len = len;
-  session->we_own = TRUE;
-  session->own_confirmed = FALSE;
-  session->owner_notified = FALSE;
-  return TRUE;
 }
 
 static gboolean
@@ -1077,26 +1009,25 @@ handle_selection_write_done(CrdServer *server,
     xfer->watch = 0;
   }
   if (xfer_drain(xfer) != 0) {
-    xfer->finished = TRUE;
+    g_ptr_array_remove_fast(session->xfers, xfer);
     fail_call(invocation, G_DBUS_ERROR_FAILED, "selection bytes could not be read");
     return TRUE;
   }
   xfer->finished = TRUE;
   if (!success) {
+    g_ptr_array_remove_fast(session->xfers, xfer);
     g_dbus_method_invocation_return_value(invocation, g_variant_new("()"));
     return TRUE;
   }
 
   rc = clipboard_set(xfer->mime, xfer->len > 0 ? xfer->data : NULL, xfer->len);
+  g_ptr_array_remove_fast(session->xfers, xfer);
   if (rc != 0) {
     fail_call(invocation, G_DBUS_ERROR_FAILED, "clipboard_set failed");
     return TRUE;
   }
-  if (g_strcmp0(xfer->mime, "text/plain") == 0 &&
-      !remember_owned_text(session, xfer->data, xfer->len)) {
-    fail_call(invocation, G_DBUS_ERROR_FAILED, "owned clipboard copy failed");
-    return TRUE;
-  }
+  session->we_own = TRUE;
+  session->seen_clip_serial = clipboard_selection_serial();
   g_dbus_method_invocation_return_value(invocation, g_variant_new("()"));
   return TRUE;
 }
@@ -1112,7 +1043,7 @@ handle_selection_read(CrdServer *server,
   CrdSession *session;
   void *data = NULL;
   size_t len = 0;
-  int ends[2] = {-1, -1};
+  int fd;
   size_t off = 0;
 
   g_variant_get(parameters, "(&o&s)", &session_handle, &mime);
@@ -1125,27 +1056,31 @@ handle_selection_read(CrdServer *server,
     fail_call(invocation, G_DBUS_ERROR_FAILED, "clipboard_get failed");
     return TRUE;
   }
-  if (pipe2(ends, O_CLOEXEC) != 0) {
+  fd = memfd_create("crd-clip-read", MFD_CLOEXEC);
+  if (fd < 0) {
     free(data);
     fail_call(invocation, G_DBUS_ERROR_FAILED, g_strerror(errno));
     return TRUE;
   }
   while (off < len) {
-    ssize_t wrote = write(ends[1], (const unsigned char *) data + off, len - off);
+    ssize_t wrote = write(fd, (const unsigned char *) data + off, len - off);
     if (wrote < 0) {
       if (errno == EINTR)
         continue;
-      close(ends[0]);
-      close(ends[1]);
+      close(fd);
       free(data);
-      fail_call(invocation, G_DBUS_ERROR_FAILED, "selection read pipe write failed");
+      fail_call(invocation, G_DBUS_ERROR_FAILED, "selection read memfd write failed");
       return TRUE;
     }
     off += (size_t) wrote;
   }
   free(data);
-  close(ends[1]);
-  if (!return_fd(invocation, ends[0], TRUE))
+  if (lseek(fd, 0, SEEK_SET) < 0) {
+    close(fd);
+    fail_call(invocation, G_DBUS_ERROR_FAILED, "selection read memfd seek failed");
+    return TRUE;
+  }
+  if (!return_fd(invocation, fd, TRUE))
     return TRUE;
   return TRUE;
 }
@@ -1750,6 +1685,7 @@ crd_portal_run(const char *bus_address)
     fprintf(stderr, "capture_init başarısız\n");
     return 4;
   }
+  capture_set_layout_change_cb(eis_server_notify_regions_changed);
   eis_server_set_capture_info(capture_stream_info);
   eis_server_set_capture_streams(capture_stream_count, capture_stream_info_at);
 

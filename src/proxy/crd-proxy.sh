@@ -442,7 +442,10 @@ start_bus() {
 
   local name
   if [[ "${#FORWARD[@]}" -gt 0 ]]; then
-    local -a forward_cmd=(xdg-dbus-proxy "${REAL_BUS}" "${FORWARD_SOCK}" --filter --log)
+    local -a forward_cmd=(xdg-dbus-proxy "${REAL_BUS}" "${FORWARD_SOCK}" --filter)
+    if [[ "${CRD_PROXY_LOG:-0}" == "1" ]]; then
+      forward_cmd+=(--log)
+    fi
     for name in "${FORWARD[@]}"; do
       forward_cmd+=(--talk="${name}")
     done
@@ -474,9 +477,12 @@ start_bus() {
   fi
 
   local -a face_cmd=(
-    xdg-dbus-proxy "${PRIVATE_ADDR}" "${FACE_SOCK}" --filter --log
+    xdg-dbus-proxy "${PRIVATE_ADDR}" "${FACE_SOCK}" --filter
     --talk="${PORTAL_NAME}"
   )
+  if [[ "${CRD_PROXY_LOG:-0}" == "1" ]]; then
+    face_cmd+=(--log)
+  fi
   for name in "${FORWARD[@]}"; do
     face_cmd+=(--talk="${name}")
   done

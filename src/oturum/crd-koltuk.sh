@@ -538,6 +538,15 @@ read_seat() {
   return 0
 }
 
+portal_alive() {
+  local pfile="${STATE}/portal.pid"
+  local pid
+  [[ -f "${pfile}" ]] || return 1
+  pid="$(tr -d '[:space:]' <"${pfile}" 2>/dev/null || true)"
+  [[ "${pid}" =~ ^[0-9]+$ && "${pid}" -gt 1 ]] || return 1
+  kill -0 "${pid}" 2>/dev/null
+}
+
 on_exit() {
   stop_stack
   if [[ -n "${gtk_pid}" ]] && kill -0 "${gtk_pid}" 2>/dev/null; then
@@ -561,8 +570,10 @@ while true; do
   if read_seat; then
     key="${seat_uid}:${seat_wl}:${seat_sid}"
     host_up=0
-    if [[ -n "${host_pid}" ]] && kill -0 "${host_pid}" 2>/dev/null; then
+    if [[ -n "${host_pid}" ]] && kill -0 "${host_pid}" 2>/dev/null && portal_alive; then
       host_up=1
+    elif [[ -n "${host_pid}" ]] && kill -0 "${host_pid}" 2>/dev/null; then
+      log "portal süreci düştü, yığın yeniden kuruluyor"
     fi
     if [[ "${key}" != "${current_key}" && "${host_up}" == "1" ]]; then
       headless_active=0
@@ -575,7 +586,7 @@ while true; do
         publish_ekran "${abs}"
         log "kesintisiz ${current_key} -> ${key}"
         current_key="${key}"
-        if [[ ! -p ${HOST_RUNTIME}/crd-for-linux-audio/fifo && -x "${SES}" ]]; then
+        if [[ -x "${SES}" ]]; then
           runuser -u "${HOST_USER}" -- env XDG_RUNTIME_DIR=${HOST_RUNTIME} \
             "${SES}" --start >>"${LOG}" 2>&1 || true
         fi
