@@ -19,11 +19,13 @@ cikti.o: cikti.c cikti.h $(GEN_H)
 gen/xdg.o: $(GEN_C) $(GEN_H)
 	$(CC) $(CFLAGS) -Igen -Wno-unused-parameter -c -o $@ $(GEN_C)
 
+ifeq ($(words $(wildcard $(PROTO))),$(words $(PROTO)))
 $(GEN_H): $(PROTO)
 	wayland-scanner client-header $< $@
 
 $(GEN_C): $(PROTO)
 	wayland-scanner private-code $< $@
+endif
 
 clean:
 	rm -f cikti.o gen/xdg.o libcrd_cikti.a

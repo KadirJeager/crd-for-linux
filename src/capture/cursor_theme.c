@@ -1,5 +1,6 @@
 #include "cursor_theme.h"
 
+#ifdef CRD_HAVE_HYPRCURSOR
 #include <hyprcursor/hyprcursor.h>
 #include <cairo/cairo.h>
 
@@ -287,3 +288,14 @@ int cursor_theme_copy(int width, int height, int hotspot_x, int hotspot_y,
 		*out_hy = T.shapes[chosen].hy;
 	return 0;
 }
+
+#else
+/* KWin supplies cursor metadata directly; no Hyprland dependency is needed. */
+int cursor_theme_copy(int width, int height, int hotspot_x, int hotspot_y,
+                      uint8_t *dst, int dst_stride, int *out_hx, int *out_hy)
+{
+    (void)width; (void)height; (void)hotspot_x; (void)hotspot_y;
+    (void)dst; (void)dst_stride; (void)out_hx; (void)out_hy;
+    return -1;
+}
+#endif
