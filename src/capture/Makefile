@@ -32,8 +32,9 @@ olc: olc.o libcrd_capture.a $(CIKTI_A)
 capture.o: capture.c capture.h cursor_theme.h ../cikti/cikti.h $(GEN_COPY_H) $(GEN_SRC_H) $(GEN_KWIN_H)
 	$(CC) $(CFLAGS) -Igen -c -o $@ capture.c
 
+CURSOR_THEME_CFLAGS := $(shell pkg-config --exists hyprcursor cairo && pkg-config --cflags hyprcursor cairo && echo -DCRD_HAVE_HYPRCURSOR)
 cursor_theme.o: cursor_theme.c cursor_theme.h
-	$(CC) $(CFLAGS) $(shell pkg-config --cflags hyprcursor cairo) -c -o $@ cursor_theme.c
+	$(CC) $(CFLAGS) $(CURSOR_THEME_CFLAGS) -c -o $@ cursor_theme.c
 
 olc.o: olc.c capture.h
 	$(CC) $(CFLAGS) -c -o $@ olc.c
@@ -56,6 +57,7 @@ gen/source.o: $(GEN_SRC_C) $(GEN_SRC_H)
 gen/foreign.o: gen/ext-foreign-toplevel-stub.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+ifeq ($(words $(wildcard $(PROTO_COPY) $(PROTO_SRC))),$(words $(PROTO_COPY) $(PROTO_SRC)))
 $(GEN_COPY_H): $(PROTO_COPY)
 	wayland-scanner client-header $< $@
 
@@ -67,6 +69,7 @@ $(GEN_SRC_H): $(PROTO_SRC)
 
 $(GEN_SRC_C): $(PROTO_SRC)
 	wayland-scanner private-code $< $@
+endif
 
 clean:
 	rm -f capture.o cursor_theme.o olc.o olc libcrd_capture.a gen/copy.o gen/source.o gen/foreign.o gen/kwin.o
