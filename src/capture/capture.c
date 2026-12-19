@@ -2824,7 +2824,7 @@ static int setup_wayland(const char *wl_display)
 			s->cap_h = new_h;
 			g.nstreams++;
 			pthread_mutex_unlock(&g.mu);
-			publish_output_info(s, s->chosen->x, s->chosen->y,
+			publish_output_info(s, s->logical_x, s->logical_y,
 					    new_w, new_h, s->chosen->name);
 			continue;
 		}

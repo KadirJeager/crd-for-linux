@@ -10,10 +10,12 @@
 #include <errno.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 static FILE *proof;
@@ -137,43 +139,39 @@ process_ei_event(struct client_state *st, struct ei_event *event)
 	}
 }
 
+static int64_t
+monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static bool
 run_client_until(struct ei *ei, struct client_state *st, int timeout_ms,
 		 bool (*done)(const struct client_state *st, const void *arg), const void *arg)
 {
-	struct pollfd pfd = {
-	    .fd = ei_get_fd(ei),
-	    .events = POLLIN,
-	};
-	int elapsed = 0;
+	struct pollfd pfd = {.fd = ei_get_fd(ei), .events = POLLIN};
+	int64_t deadline = monotonic_ms() + timeout_ms;
 
-	while (elapsed < timeout_ms) {
-		int wait = timeout_ms - elapsed;
-		if (wait > 50) {
-			wait = 50;
-		}
-
-		if (done && done(st, arg)) {
+	for (;;) {
+		int64_t remain = deadline - monotonic_ms();
+		int wait;
+		if (done && done(st, arg))
 			return true;
-		}
-
-		if (poll(&pfd, 1, wait) > 0) {
+		if (remain <= 0)
+			return false;
+		wait = remain > 50 ? 50 : (int)remain;
+		if (poll(&pfd, 1, wait) > 0)
 			ei_dispatch(ei);
-		}
-
-		while (true) {
+		for (;;) {
 			struct ei_event *event = ei_get_event(ei);
-			if (!event) {
+			if (!event)
 				break;
-			}
 			process_ei_event(st, event);
 			ei_event_unref(event);
 		}
-
-		elapsed += wait;
 	}
-
-	return done && done(st, arg);
 }
 
 static bool
@@ -196,6 +194,20 @@ keymap_is(const struct client_state *st, const void *arg)
 
 	return st->keymap_text && st->keymap_size == strlen(want) + 1 &&
 	       memcmp(st->keymap_text, want, st->keymap_size) == 0;
+}
+
+struct refresh_target {
+	const char *text;
+	int removed, added;
+};
+
+static bool
+refresh_done(const struct client_state *st, const void *arg)
+{
+	const struct refresh_target *want = arg;
+	return keymap_is(st, want->text) &&
+	       st->devices_removed >= want->removed + 1 &&
+	       st->devices_added >= want->added + 1;
 }
 
 static char *
@@ -247,7 +259,8 @@ check_keymap_refresh(struct ei *ei, struct client_state *st)
 			run_client_until(ei, st, 500, NULL, NULL);
 			seen = st->devices_removed == removed && st->devices_added == added;
 		} else {
-			seen = run_client_until(ei, st, 5000, keymap_is, text) &&
+			const struct refresh_target target = {text, removed, added};
+			seen = run_client_until(ei, st, 5000, refresh_done, &target) &&
 			       st->devices_removed == removed + 1 &&
 			       st->devices_added == added + 1;
 		}

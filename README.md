@@ -12,7 +12,7 @@ Google's Chrome Remote Desktop host on Linux normally starts a separate virtual 
 |---|---|
 | Hyprland 0.56 (CachyOS, greetd + dms-greeter) | **Works.** Video, mouse, keyboard (incl. Turkish layout), two-way clipboard, audio, login from the lock screen and seamless handover verified. |
 | Sway, river, labwc, niri, Wayfire (wlroots) | **Untested.** Uses the same Wayland protocols, so it is expected to work. |
-| KDE Plasma 6 (KWin) | **Written, untested.** Capture via KWin's own screencast (`zkde_screencast`), input via `fake_input`, same clipboard. No greeter (SDDM) and no seamless handover at login. |
+| KDE Plasma 6 (KWin) | **Tested on CachyOS / Plasma 6.8.4 in a logged-in session.** Physical display capture, mouse and keyboard work with CRD 159. Disable CRD’s “Resize to fit” (remote resolution changes); use client-side display scaling. SDDM greeter, lock-screen handover, and the system installer were not tested. |
 | GNOME (Mutter) | **Untested.** On GNOME the CRD host uses Mutter's own remote desktop interface; `kur.sh` installs a user unit that starts it in your session. Greeter (GDM) is not supported. |
 | Multiple monitors | **Written, multi-monitor untested; single-monitor verified.** Shares all active Wayland outputs (`CRD_OUTPUT` restricts to one). |
 | File transfer | Not yet. |

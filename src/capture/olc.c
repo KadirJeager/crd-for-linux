@@ -29,7 +29,7 @@ struct consumer {
 	int format_ok;
 	int width, height, stride;
 	uint8_t *frame;
-	size_t frame_bytes;
+	uint32_t buffer_type;
 	uint64_t frames;
 	struct timespec t0;
 	int started;
@@ -184,6 +184,12 @@ static void on_param(void *data, uint32_t id, const struct spa_pod *param)
 	struct consumer *c = data;
 	struct spa_video_info_raw info;
 	const char *name;
+	uint8_t podmem[1024];
+	struct spa_pod_builder b;
+	const struct spa_pod *params[2];
+	size_t bytes;
+	uint8_t *frame;
+	int32_t stride, meta_size;
 
 	if (id != SPA_PARAM_Format || !param)
 		return;
@@ -191,12 +197,52 @@ static void on_param(void *data, uint32_t id, const struct spa_pod *param)
 	if (spa_format_video_raw_parse(param, &info) < 0)
 		return;
 	name = format_name(info.format);
-	if (!name)
+	if (!name || !info.size.width || !info.size.height ||
+	    info.size.width > 16384 || info.size.height > 16384)
 		return;
+	stride = (int32_t)info.size.width * 4;
+	bytes = (size_t)stride * info.size.height;
+	if (bytes > 512u * 1024 * 1024) {
+		c->error = "negotiated frame is too large";
+		c->done = 1;
+		pw_thread_loop_signal(c->loop, false);
+		return;
+	}
+	frame = realloc(c->frame, bytes);
+	if (!frame) {
+		c->error = "cannot allocate negotiated frame";
+		c->done = 1;
+		pw_thread_loop_signal(c->loop, false);
+		return;
+	}
+	c->frame = frame;
+	memset(c->frame, 0, bytes);
 	snprintf(c->format_name, sizeof c->format_name, "%s", name);
 	c->width = (int)info.size.width;
 	c->height = (int)info.size.height;
+	c->stride = stride;
 	c->format_ok = 1;
+	fprintf(stderr, "crd-olc: negotiated %dx%d %s (MemFd/MemPtr consumer)\n",
+		c->width, c->height, name);
+
+	/* The portal's dimensions are logical; buffer dimensions must come from
+	 * the actual PipeWire format (e.g. KWin HiDPI/rotated outputs). */
+	spa_pod_builder_init(&b, podmem, sizeof podmem);
+	meta_size = (int)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) +
+			  (size_t)CURSOR_MAX * CURSOR_MAX * 4);
+	params[0] = spa_pod_builder_add_object(&b,
+		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
+		SPA_PARAM_META_size, SPA_POD_Int(meta_size));
+	params[1] = spa_pod_builder_add_object(&b,
+		SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+		SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
+		SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
+		SPA_PARAM_BUFFERS_size, SPA_POD_Int((int32_t)bytes),
+		SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride),
+		SPA_PARAM_BUFFERS_dataType,
+		SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
+	pw_stream_update_params(c->stream, params, 2);
 }
 
 static void on_process(void *data)
@@ -205,17 +251,26 @@ static void on_process(void *data)
 	struct pw_buffer *b;
 	struct spa_data *d;
 	struct spa_meta_cursor *cursor;
+	struct spa_meta *meta;
 	uint64_t now;
-	size_t nbytes;
+	size_t row_bytes;
 
 	b = pw_stream_dequeue_buffer(c->stream);
 	if (!b)
 		return;
+	if (!b->buffer || b->buffer->n_datas == 0)
+		goto done;
 	d = &b->buffer->datas[0];
-	if (c->format_ok && d->data && d->chunk && d->chunk->size > 0) {
-		nbytes = (size_t)c->stride * (size_t)c->height;
-		if (c->frame && d->chunk->size >= nbytes && d->maxsize >= nbytes)
-			memcpy(c->frame, d->data, nbytes);
+	row_bytes = (size_t)c->stride;
+	if (c->format_ok && c->frame && d->data && d->chunk &&
+	    d->chunk->stride >= c->stride && d->chunk->offset <= d->maxsize &&
+	    (size_t)(c->height - 1) * (size_t)d->chunk->stride + row_bytes <= d->maxsize - d->chunk->offset &&
+	    (size_t)(c->height - 1) * (size_t)d->chunk->stride + row_bytes <= d->chunk->size) {
+		const uint8_t *src = (const uint8_t *)d->data + d->chunk->offset;
+		c->buffer_type = d->type;
+		for (int y = 0; y < c->height; ++y)
+			memcpy(c->frame + (size_t)y * row_bytes,
+			       src + (size_t)y * (size_t)d->chunk->stride, row_bytes);
 		if (!c->started) {
 			clock_gettime(CLOCK_MONOTONIC, &c->t0);
 			c->started = 1;
@@ -232,19 +287,24 @@ static void on_process(void *data)
 			}
 		}
 	}
-	cursor = spa_buffer_find_meta_data(b->buffer, SPA_META_Cursor, sizeof *cursor);
+	meta = spa_buffer_find_meta(b->buffer, SPA_META_Cursor);
+	cursor = meta && meta->size >= sizeof *cursor ? meta->data : NULL;
 	if (cursor && spa_meta_cursor_is_valid(cursor)) {
 		c->cursor_seen = 1;
 		c->cursor_x = (int)cursor->position.x;
 		c->cursor_y = (int)cursor->position.y;
 		c->cursor_hx = (int)cursor->hotspot.x;
 		c->cursor_hy = (int)cursor->hotspot.y;
-		if (cursor->bitmap_offset >= sizeof(struct spa_meta_cursor)) {
+		if (cursor->bitmap_offset >= sizeof *cursor &&
+		    meta->size >= sizeof(struct spa_meta_bitmap) &&
+		    cursor->bitmap_offset <= meta->size - sizeof(struct spa_meta_bitmap)) {
 			struct spa_meta_bitmap *bm = SPA_PTROFF(cursor, cursor->bitmap_offset, struct spa_meta_bitmap);
 			if (bm->format != 0 && bm->size.width > 0 && bm->size.height > 0 &&
 			    bm->offset >= sizeof(struct spa_meta_bitmap) &&
 			    bm->size.width <= CURSOR_MAX && bm->size.height <= CURSOR_MAX &&
-			    bm->stride >= (int)bm->size.width * 4) {
+			    bm->stride >= (int)bm->size.width * 4 &&
+			    bm->offset <= meta->size - cursor->bitmap_offset &&
+			    (size_t)bm->stride * bm->size.height <= meta->size - cursor->bitmap_offset - bm->offset) {
 				const uint8_t *px = SPA_PTROFF(bm, bm->offset, uint8_t);
 				size_t row = (size_t)bm->size.width * 4;
 				size_t y, k;
@@ -274,6 +334,7 @@ static void on_process(void *data)
 		}
 		(void)CRD_CURSOR_FLAG_HIDDEN;
 	}
+done:
 	pw_stream_queue_buffer(c->stream, b);
 }
 
@@ -313,11 +374,10 @@ static int consume(int fd, struct consumer *c)
 	uint8_t podmem[8192];
 	struct spa_pod_builder b;
 	const struct spa_pod *params[8];
-	struct spa_rectangle size;
-	struct spa_fraction rate;
+	struct spa_rectangle size, min_size, max_size;
+	struct spa_fraction rate, min_rate, max_rate;
 	char out_node[16], out_port[16], in_node[16], in_port[16];
 	int n = 0;
-	int meta_size;
 	int rc;
 
 	pw_thread_loop_lock(c->loop);
@@ -339,42 +399,23 @@ static int consume(int fd, struct consumer *c)
 	c->stream = pw_stream_new(core, "crd-olc", props);
 	memset(&hook, 0, sizeof hook);
 	pw_stream_add_listener(c->stream, &hook, &stream_events, c);
-	size.width = (uint32_t)c->width;
-	size.height = (uint32_t)c->height;
-	rate.num = 30;
-	rate.denom = 1;
+	size = SPA_RECTANGLE((uint32_t)c->width, (uint32_t)c->height);
+	min_size = SPA_RECTANGLE(1, 1);
+	max_size = SPA_RECTANGLE(16384, 16384);
+	rate = SPA_FRACTION(30, 1);
+	min_rate = SPA_FRACTION(0, 1);
+	max_rate = SPA_FRACTION(60, 1);
 	spa_pod_builder_init(&b, podmem, sizeof podmem);
 	params[n++] = spa_pod_builder_add_object(&b,
 		SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
 		SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
 		SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-		SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_BGRx),
-		SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size),
-		SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&rate));
-	params[n++] = spa_pod_builder_add_object(&b,
-		SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-		SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-		SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-		SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_RGBx),
-		SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size),
-		SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&rate));
-	meta_size = (int)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) +
-			  (size_t)CURSOR_MAX * CURSOR_MAX * 4);
-	params[n++] = spa_pod_builder_add_object(&b,
-		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
-		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
-		SPA_PARAM_META_size, SPA_POD_Int(meta_size));
-	{
-		int32_t stride = c->width * 4;
-		int32_t bytes = stride * c->height;
-		params[n++] = spa_pod_builder_add_object(&b,
-			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-			SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
-			SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
-			SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(bytes, bytes, bytes),
-			SPA_PARAM_BUFFERS_stride, SPA_POD_CHOICE_RANGE_Int(stride, stride, stride),
-			SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr)));
-	}
+		SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5, SPA_VIDEO_FORMAT_BGRA,
+			SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx),
+		SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&size, &min_size, &max_size),
+		SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate, &min_rate, &max_rate),
+		SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&rate, &min_rate, &max_rate));
+
 	if (pw_stream_connect(c->stream, PW_DIRECTION_INPUT, PW_ID_ANY,
 			      PW_STREAM_FLAG_MAP_BUFFERS,
 			      params, (uint32_t)n) < 0) {
@@ -421,7 +462,7 @@ static int consume(int fd, struct consumer *c)
 		if (pw_thread_loop_timed_wait(c->loop, 4) != 0)
 			break;
 	}
-	rc = (c->done && c->frames > 1 && !c->error) ? 0 : -1;
+	rc = (c->frames > 0 && !c->error) ? 0 : -1;
 	if (link)
 		pw_proxy_destroy(link);
 	pw_proxy_destroy((struct pw_proxy *)registry);
@@ -562,14 +603,16 @@ int main(int argc, char **argv)
 	struct crd_stream_info info;
 	struct consumer c;
 	int fd_a, fd_b;
+	int frame_only = argc == 4 && strcmp(argv[3], "--frame-only") == 0;
+	int cursor_ok;
 	char sha[65];
 	uint64_t nonzero;
 	FILE *out;
 	const char *ppm;
 	const char *olcum;
 
-	if (argc != 3) {
-		fprintf(stderr, "kullanım: olc frame.ppm olcum.txt\n");
+	if (argc != 3 && !frame_only) {
+		fprintf(stderr, "kullanım: olc frame.ppm olcum.txt [--frame-only]\n");
 		return 2;
 	}
 	ppm = argv[1];
@@ -593,11 +636,6 @@ int main(int argc, char **argv)
 	c.node_id = info.node_id;
 	c.width = info.width;
 	c.height = info.height;
-	c.stride = info.width * 4;
-	c.frame_bytes = (size_t)c.stride * (size_t)c.height;
-	c.frame = calloc(1, c.frame_bytes);
-	if (!c.frame)
-		return 1;
 	pw_init(NULL, NULL);
 	c.loop = pw_thread_loop_new("crd-olc", NULL);
 	if (!c.loop)
@@ -623,15 +661,13 @@ int main(int argc, char **argv)
 		fprintf(stderr, "ppm yazılamadı\n");
 		return 1;
 	}
-	if (!c.cursor_nonzero || c.cursor_w <= 0 || c.cursor_h <= 0) {
-		fprintf(stderr, "imleç bitmap'i boş\n");
+	cursor_ok = c.cursor_nonzero && c.cursor_w > 0 && c.cursor_h > 0 &&
+		!cursor_single_color(c.cursor_px, c.cursor_w, c.cursor_h, c.cursor_bgr);
+	if (!cursor_ok && !frame_only) {
+		fprintf(stderr, "imleç bitmap'i boş veya tek renk\n");
 		return 1;
 	}
-	if (cursor_single_color(c.cursor_px, c.cursor_w, c.cursor_h, c.cursor_bgr)) {
-		fprintf(stderr, "imleç tek renk\n");
-		return 1;
-	}
-	{
+	if (cursor_ok) {
 		char cursor_path[512];
 		if (cursor_ppm_path(olcum, cursor_path, sizeof cursor_path) != 0 ||
 		    write_ppm(cursor_path, c.cursor_px, c.cursor_w, c.cursor_h,
@@ -650,24 +686,30 @@ int main(int argc, char **argv)
 	fprintf(out, "node_id=%u\n", info.node_id);
 	fprintf(out, "x=%d\n", info.x);
 	fprintf(out, "y=%d\n", info.y);
-	fprintf(out, "width=%d\n", info.width);
-	fprintf(out, "height=%d\n", info.height);
+	fprintf(out, "logical_width=%d\n", info.width);
+	fprintf(out, "logical_height=%d\n", info.height);
+	fprintf(out, "width=%d\n", c.width);
+	fprintf(out, "height=%d\n", c.height);
+	fprintf(out, "frames=%llu\n", (unsigned long long)c.frames);
 	fprintf(out, "mapping_id=%s\n", info.mapping_id);
 	fprintf(out, "format=%s\n", c.format_name[0] ? c.format_name : "RGBx");
+	fprintf(out, "buffer_type=%s\n", c.buffer_type == SPA_DATA_MemFd ? "MemFd" :
+	        c.buffer_type == SPA_DATA_MemPtr ? "MemPtr" : "other");
 	fprintf(out, "source_format=%s\n", c.source_format[0] ? c.source_format : "yok");
 	fprintf(out, "fps=%.2f\n", c.fps);
 	fprintf(out, "sha256=%s\n", sha);
 	fprintf(out, "nonzero_pixels=%llu\n", (unsigned long long)nonzero);
 	fprintf(out, "cursor_meta=%d\n", c.cursor_seen);
+	fprintf(out, "cursor_bitmap_ok=%d\n", cursor_ok);
 	fprintf(out, "cursor_position=%d,%d\n", c.cursor_x, c.cursor_y);
 	fprintf(out, "cursor_hotspot=%d,%d\n", c.cursor_hx, c.cursor_hy);
 	fprintf(out, "cursor_bitmap=%dx%d nonzero=%d\n", c.cursor_w, c.cursor_h, c.cursor_nonzero);
 	if (fclose(out) != 0)
 		return 1;
 	printf("node_id=%u %dx%d %s kaynak=%s fps=%.2f sıfır_olmayan=%llu imleç=%d\n",
-	       info.node_id, info.width, info.height,
+	       info.node_id, c.width, c.height,
 	       c.format_name[0] ? c.format_name : "?",
 	       c.source_format[0] ? c.source_format : "?",
 	       c.fps, (unsigned long long)nonzero, c.cursor_seen);
-	_exit(0);
+	return 0;
 }

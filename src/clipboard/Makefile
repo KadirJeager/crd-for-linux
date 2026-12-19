@@ -25,11 +25,13 @@ kanit: pano_test
 probe-get-fail: pano_test
 	./pano_test --probe-get-fail
 
+ifeq ($(words $(wildcard $(EXT_XML))),$(words $(EXT_XML)))
 gen/ext-data-control-v1-client-protocol.h: $(EXT_XML)
 	wayland-scanner client-header $< $@
 
 gen/ext-data-control-v1-protocol.c: $(EXT_XML)
 	wayland-scanner private-code $< $@
+endif
 
 gen/wlr-data-control-unstable-v1-client-protocol.h: $(WLR_XML)
 	wayland-scanner client-header $< $@
