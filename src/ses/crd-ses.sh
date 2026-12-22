@@ -4,6 +4,9 @@
 # CRD 157, CHROME_REMOTE_DESKTOP_AUDIO_PIPE doluysa bu boruyu (48 kHz, s16le, stereo) okur.
 set -u
 
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly KOPRU="${SCRIPT_DIR}/crd-ses-kopru"
+
 RUNTIME="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 DIR="${RUNTIME}/crd-for-linux-audio"
 FIFO="${DIR}/fifo"
@@ -14,7 +17,7 @@ monitor_sink() {
   local sink
   sink="$(pactl get-default-sink 2>/dev/null || true)"
   [[ -n "${sink}" ]] || return 1
-  # pw-cat hedefi PipeWire düğüm adıdır. "sink.monitor" düğüm değildir;
+  # Hedef PipeWire düğüm adıdır. "sink.monitor" düğüm değildir;
   # bulunamazsa kayıt öntanımlı kaynağa, yani mikrofona düşer.
   printf '%s\n' "${sink}"
 }
@@ -43,10 +46,14 @@ cmd_loop() {
       sleep 1
       continue
     }
-    # stream.capture.sink: hedef hoparlörün monitör kapılarıdır, mikrofon değil.
-    pw-cat -r --raw --format s16 --rate 48000 --channels 2 \
-      -P 'stream.capture.sink=true' \
-      --target "${mon}" "${FIFO}" &
+    if [[ -x "${KOPRU}" ]]; then
+      "${KOPRU}" --target "${mon}" "${FIFO}" &
+    else
+      # Yedek: stream.capture.sink hedef hoparlörün monitör kapılarıdır, mikrofon değil.
+      pw-cat -r --raw --format s16 --rate 48000 --channels 2 \
+        -P 'stream.capture.sink=true node.passive=true' \
+        --target "${mon}" "${FIFO}" &
+    fi
     kid=$!
     while kill -0 "${kid}" 2>/dev/null; do
       now="$(monitor_sink)" || now=""

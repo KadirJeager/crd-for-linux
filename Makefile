@@ -1,5 +1,5 @@
 # Bileşenler bağımlılık sırasıyla derlenir.
-ALT := src/cikti src/eis src/giris src/olay src/clipboard src/capture src/netmon src/portal src/oturum
+ALT := src/cikti src/eis src/giris src/olay src/clipboard src/capture src/netmon src/portal src/oturum src/ses
 
 .PHONY: all clean $(ALT)
 

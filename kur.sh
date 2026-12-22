@@ -70,7 +70,7 @@ ortam_kapisi() {
 
 readonly PC_MODULLER=(wayland-client wayland-server wayland-protocols libpipewire-0.3
   libeis-1.0 libei-1.0 xkbcommon xkbcommon-x11 x11 x11-xcb xcb xcb-xkb gio-2.0)
-readonly KOMUTLAR=(cc make pkg-config wayland-scanner xdg-dbus-proxy setfacl pw-cat
+readonly KOMUTLAR=(cc make pkg-config wayland-scanner xdg-dbus-proxy setfacl
   python3 curl bsdtar runuser stdbuf)
 
 dagitim() {

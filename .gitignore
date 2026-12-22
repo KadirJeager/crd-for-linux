@@ -15,6 +15,8 @@ src/portal/crd-portal
 src/portal/eis-probe
 src/portal/frame-al
 src/proxy/crd-portal
+src/ses/crd-ses-kopru
+src/ses/test_ses_fifo
 
 # Google'ın paketi ve açılmış hali yeniden dağıtılmaz
 third_party/*.deb
